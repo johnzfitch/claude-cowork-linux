@@ -267,7 +267,7 @@ def patch_platform_return_gates(filepath):
 #
 # The bundle's automount-root check treats a path as an untrusted "automount
 # root" using one of two regexes, chosen by process.platform:
-#   darwin:        /^\/(net|home)(\/|$)/
+#   darwin:        /^\/(net|home)(\/|$)/  (5.11492.5: /^\/(net|home|network)(\/|$)/)
 #   everything else: /^\/net(\/|$)/
 # Because this project spoofs process.platform to "darwin" so the Cowork gate
 # returns "supported", this check also sees darwin and applies the macOS
@@ -288,7 +288,14 @@ def patch_platform_return_gates(filepath):
 # apply here regardless of the spoof. /net stays refused either way -- this
 # doesn't weaken the check or bypass any resolver, it corrects which
 # platform's rule the existing check evaluates.
-AUTOMOUNT_DARWIN_BRANCH = re.escape('?/^\\/(net|home)(\\/|$)/:')
+# The darwin alternation grows between builds: (net|home) through 1.26832.0,
+# (net|home|network) in 5.11492.5. Pinning the exact list made the pass a
+# silent no-op on 5.x. Match any lowercase alternation that names `home`, so a
+# future addition is still caught; the replacement is the build's own non-darwin
+# branch, captured below, so whatever that branch refuses stays refused.
+AUTOMOUNT_DARWIN_BRANCH = (
+    re.escape('?/^\\/(') + r'(?:[a-z]+\|)*home(?:\|[a-z]+)*' + re.escape(')(\\/|$)/:')
+)
 AUTOMOUNT_LINUX_BRANCH = re.escape('/^\\/net(\\/|$)/')
 AUTOMOUNT_DARWIN_LEAK_RE = re.compile(
     r'process\.platform===' + Q + r'darwin' + Q +

@@ -547,6 +547,25 @@ else
 fi
 assert_parses "$AUTOMOUNT2" "automount: two-site chunk parses after patching"
 
+# 5.11492.5 grew the darwin alternation to (net|home|network). A pattern pinned
+# to (net|home) silently matched nothing there and left /home refused, which
+# emptied the device bridge's home listing. Any alternation naming `home` must
+# be rewritten; one that doesn't name `home` must be left alone.
+AUTOMOUNT5="$TMP/automount_5x.js"
+cat > "$AUTOMOUNT5" <<'EOF'
+"use strict";
+function ke(){let t=process.platform;if(t!==`darwin`&&t!==`win32`)return{status:`unsupported`,reason:`nope`};return{status:`supported`}}
+function Lk(e){return Bk(e,process.platform==="darwin"?/^\/(net|home|network)(\/|$)/:/^\/net(\/|$)/)}
+function Zz(e){return Bk(e,process.platform==="darwin"?/^\/(net|network)(\/|$)/:/^\/net(\/|$)/)}
+function Bk(e,t){return t.test(e)}
+EOF
+python3 "$REPO_ROOT/enable-cowork.py" "$AUTOMOUNT5" >/dev/null 2>&1
+refute_grep "$AUTOMOUNT5" 'net\|home\|network' "automount 5.x: (net|home|network) branch removed"
+assert_grep "$AUTOMOUNT5" 'Bk\(e,/\^\\/net\(' "automount 5.x: non-darwin /net branch kept"
+assert_grep "$AUTOMOUNT5" 'net\|network\)'     "automount 5.x: an alternation without home is left alone"
+assert_grep "$AUTOMOUNT5" 'cowork-automount-patched' "automount 5.x: marker present"
+assert_parses "$AUTOMOUNT5" "automount 5.x: chunk parses after patching"
+
 # Marker-guarded: a second run must not touch a file it already patched.
 _before="$(cat "$AUTOMOUNT2")"
 python3 "$REPO_ROOT/enable-cowork.py" "$AUTOMOUNT2" >/dev/null 2>&1
