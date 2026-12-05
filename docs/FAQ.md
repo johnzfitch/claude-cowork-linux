@@ -400,6 +400,36 @@ Status: the profile is covered by `tests/node/current-path/bwrap_sandbox.test.cj
 
 </details>
 
+<details>
+<summary><strong>What can a claude.ai chat do on this computer through <code>device_bash</code>?</strong></summary>
+
+A claude.ai chat linked to this computer (claude.ai/code, or Claude on the phone with the computer linked) gets a `device_bash` tool. On macOS that runs in the Cowork VM: only the folders you connected appear, at `$HOME/mnt/<name>`, nothing else on the machine is reachable, and `rm` fails in a connected folder until you grant delete permission for it.
+
+Here it runs in a bubblewrap sandbox built for the same shape (`stubs/cowork/bridge_sandbox.js`). It is always on and independent of `CLAUDE_COWORK_SANDBOX`:
+
+- Only `/usr` and `/etc` (read-only), a private `/tmp`, and a scratch home at `/sessions/<name>`. Your real home directory, the session bus, the display and agent sockets are not there; the environment is rebuilt from scratch.
+- Connected folders appear at `$HOME/mnt/<name>`, read-only when connected that way. Your home folder itself, shallow paths, credential stores, `~/.config/Claude`, this install and its logs can't be connected.
+- In a read-write folder, writing and creating work but deleting and renaming are refused (Landlock, via a small `python3` helper) until you approve the delete-permission prompt; then they work for that folder. A folder that needs the guard is refused if Landlock or `/usr/bin/python3` is missing, rather than run unguarded.
+- No network unless you opt in.
+
+Opt-ins, read on every call, in `~/.config/claude-cowork/bridge.json`:
+
+```json
+{ "network": true, "readOnlyFiles": ["~/.clasprc.json"] }
+```
+
+`readOnlyFiles` are bound read-only at the same path under the sandbox home, so `~/...` still finds them. Turning the network on lets any linked chat with a connected folder send data anywhere; there is no per-host allowlist.
+
+Differences from the VM: a refused delete says "Permission denied", not "Operation not permitted"; tools installed under your home (Homebrew, `~/.local/bin`) aren't visible; `git commit` in a folder without delete permission fails on its lock files, as on the VM.
+
+```bash
+grep '\[bridge-sandbox\]' ~/.local/state/claude-cowork/logs/claude-swift-trace.log | tail   # mounts, network, delete guard per call
+```
+
+Before this, `device_bash` ran as plain host bash in the install directory with your home, session bus and network, and never mounted the connected folders.
+
+</details>
+
 ---
 
 ## Desktop Environment
