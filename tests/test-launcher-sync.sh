@@ -157,13 +157,46 @@ else
         fail "main was not repointed: $(cat "$TREE/linux-app-extracted/package.json")"
     fi
 
-    # A main the sed cannot rewrite must say so. It used to pass the looser
+    # The other entry spellings the bundle has used: a "./" prefix, and the
+    # launcher.js entry of 18.x builds (#209).
+    for main in './.vite/build/index.pre.js' '.vite/build/launcher.js' './.vite/build/launcher.js'; do
+        build_fixture
+        printf '{\n  "main": "%s",\n  "version": "1"\n}\n' "$main" > "$TREE/linux-app-extracted/package.json"
+        run_launch >/dev/null
+        if grep -q '"main": "frame-fix-entry.js",' "$TREE/linux-app-extracted/package.json"; then
+            pass "main $main is repointed at frame-fix-entry.js"
+        else
+            fail "main $main was not repointed: $(cat "$TREE/linux-app-extracted/package.json")"
+        fi
+    done
+
+    # Whitespace around the colon is the packer's choice, not ours.
+    build_fixture
+    printf '{\n\t"main"\t:\t".vite/build/launcher.js"\n}\n' > "$TREE/linux-app-extracted/package.json"
+    run_launch >/dev/null
+    if grep -q '"main": "frame-fix-entry.js"' "$TREE/linux-app-extracted/package.json"; then
+        pass "a tab-separated main is repointed"
+    else
+        fail "a tab-separated main was not repointed: $(cat "$TREE/linux-app-extracted/package.json")"
+    fi
+
+    # Once repointed, later launches must not warn about their own rewrite.
+    build_fixture
+    run_launch >/dev/null
+    out="$(run_launch)"
+    if grep -q "WARN: package.json names an entry point" <<<"$out"; then
+        fail "warned about the entry point it had already rewritten"
+    else
+        pass "an already-repointed main is left alone quietly"
+    fi
+
+    # A main the sed cannot rewrite must say so. It used to pass a looser
     # guard, no-op in the sed, print "Fixing entry point..." anyway, and bump
     # mtime on every launch forever while the app ran its own entry point.
     build_fixture
-    echo '{"main":"./.vite/build/index.pre.js"}' > "$TREE/linux-app-extracted/package.json"
+    echo '{"main":".vite/build/boot.js"}' > "$TREE/linux-app-extracted/package.json"
     out="$(run_launch)"
-    if grep -q "WARN: package.json still points at index.pre.js" <<<"$out"; then
+    if grep -q "WARN: package.json names an entry point this patch does not know" <<<"$out"; then
         pass "an unrewritable main warns instead of silently claiming success"
     else
         fail "an unrewritable main was patched silently or not reported"

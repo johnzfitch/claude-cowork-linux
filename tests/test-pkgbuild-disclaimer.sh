@@ -12,6 +12,8 @@
 # 2. It still runs the Claude CLI for every argv shape the bundle uses, from
 #    a fixed candidate list, never from the path the caller handed over.
 # 3. package() installs the icon its desktop entry names (#195).
+# 4. The recipe repoints every entry-point spelling the bundle has used, and
+#    package() copes with a bundle that ships no resources/*.json (#209).
 #
 # Hermetic: the script is extracted from PKGBUILD itself and run with a temp
 # HOME; no makepkg, no network.
@@ -230,6 +232,104 @@ if python3 "$REPO_ROOT/nix/extract-icns.py" "$TMP/test.icns" "$TMP/hicolor3" ../
 else
     pass "an icon name with a path separator is rejected"
 fi
+
+section "Entry point and resources on newer bundles (#209)"
+
+# The asar entry-point rewrite, lifted out of PKGBUILD as written and run as a
+# function of the package.json path.
+ENTRY_FN="$TMP/entry.sh"
+{
+    echo 'repoint_main() {'
+    echo '    local _pkgjson="$1"'
+    awk '
+      /# Repoint asar main/ { grab = 1 }
+      /# Apply the main-process patch passes/ { exit }
+      grab { print }
+    ' "$REPO_ROOT/PKGBUILD"
+    echo '}'
+} > "$ENTRY_FN"
+# shellcheck source=/dev/null
+source "$ENTRY_FN"
+
+for main in '.vite/build/index.pre.js' './.vite/build/index.pre.js' \
+            '.vite/build/launcher.js' './.vite/build/launcher.js'; do
+    printf '{\n  "name": "claude",\n  "main": "%s",\n  "version": "1"\n}\n' "$main" > "$TMP/package.json"
+    if repoint_main "$TMP/package.json" >/dev/null 2>&1 \
+        && grep -q '^  "main": "trampoline.js",$' "$TMP/package.json" \
+        && grep -q '"version": "1"' "$TMP/package.json"; then
+        pass "main $main is repointed at trampoline.js"
+    else
+        fail "main $main was not repointed: $(tr '\n' ' ' < "$TMP/package.json")"
+    fi
+done
+
+# Whitespace around the colon is the packer's choice, not ours.
+printf '{\n\t"main"\t:\t".vite/build/launcher.js"\n}\n' > "$TMP/package.json"
+if repoint_main "$TMP/package.json" >/dev/null 2>&1 && grep -q '"main": "trampoline.js"' "$TMP/package.json"; then
+    pass "a tab-separated main is repointed"
+else
+    fail "a tab-separated main was not repointed"
+fi
+
+echo '{"main": ".vite/build/boot.js"}' > "$TMP/package.json"
+if repoint_main "$TMP/package.json" >/dev/null 2>&1; then
+    fail "an unknown entry point let the build continue (the app would exit at startup)"
+else
+    pass "an unknown entry point fails the build"
+fi
+
+# package()'s resource install, lifted the same way, against a tree with no
+# top-level *.json (18.x keeps its i18n inside the asar).
+INSTALL_FN="$TMP/install-res.sh"
+{
+    echo 'install_resources() {'
+    awk '
+      /install -d "\$\{pkgdir\}\/usr\/lib\/claude-cowork\/resources\/i18n"/ { grab = 1 }
+      /cowork-plugin-shim.sh"/ && /install -m755/ { exit }
+      grab { print }
+    ' "$REPO_ROOT/PKGBUILD"
+    echo '}'
+} > "$INSTALL_FN"
+# shellcheck source=/dev/null
+source "$INSTALL_FN"
+
+# errexit is ignored inside an `if` condition, even in a subshell, so each run
+# is a plain command and its status is tested afterwards. That is what makes a
+# failing install in the middle of the block (the #209 abort) visible.
+run_install_resources() {
+    rm -rf "$pkgdir"
+    ( set -e; install_resources ) >/dev/null 2>&1
+}
+
+srcdir="$TMP/src" pkgdir="$TMP/pkg"
+mkdir -p "$srcdir/linux-app-extracted/resources/i18n"
+echo '{}' > "$srcdir/linux-app-extracted/resources/i18n/en-US.json"
+run_install_resources; rc=$?
+if [[ $rc -eq 0 && -f "$pkgdir/usr/lib/claude-cowork/resources/i18n/en-US.json" ]]; then
+    pass "package() copes with a bundle that ships no top-level resources/*.json"
+else
+    fail "package() aborts (rc=$rc) when resources/ holds no top-level *.json"
+fi
+
+echo '{}' > "$srcdir/linux-app-extracted/resources/en-US.json"
+run_install_resources; rc=$?
+if [[ $rc -eq 0 \
+   && -f "$pkgdir/usr/lib/claude-cowork/resources/en-US.json" \
+   && -f "$pkgdir/usr/lib/claude-cowork/resources/i18n/en-US.json" ]]; then
+    pass "package() still installs the i18n JSONs older bundles ship"
+else
+    fail "package() no longer installs resources/*.json when present (rc=$rc)"
+fi
+
+rm -f "$srcdir/linux-app-extracted/resources/en-US.json" \
+      "$srcdir/linux-app-extracted/resources/i18n/en-US.json"
+run_install_resources; rc=$?
+if [[ $rc -ne 0 ]]; then
+    pass "package() fails when the bundle has no i18n JSON at all"
+else
+    fail "package() built a package with an empty resources/i18n"
+fi
+unset srcdir pkgdir
 
 echo ""
 echo -e "${BOLD}${PASS} passed, ${FAIL} failed, ${SKIP} skipped${NC}"
