@@ -566,6 +566,41 @@ assert_grep "$AUTOMOUNT5" 'net\|network\)'     "automount 5.x: an alternation wi
 assert_grep "$AUTOMOUNT5" 'cowork-automount-patched' "automount 5.x: marker present"
 assert_parses "$AUTOMOUNT5" "automount 5.x: chunk parses after patching"
 
+# Matching by shape drops whatever a later build adds to the darwin list. The
+# pass must say what it dropped, and warn on a root nobody has reviewed --
+# while still patching, since leaving /home refused breaks the app.
+AUTOMOUNT_OUT="$TMP/automount_out.txt"
+AUTOMOUNT_ERR="$TMP/automount_err.txt"
+AUTOMOUNT_KNOWN="$TMP/automount_known_roots.js"
+cat > "$AUTOMOUNT_KNOWN" <<'EOF'
+"use strict";
+function ke(){let t=process.platform;if(t!==`darwin`&&t!==`win32`)return{status:`unsupported`,reason:`nope`};return{status:`supported`}}
+function Lk(e){return Bk(e,process.platform==="darwin"?/^\/(net|home|network)(\/|$)/:/^\/net(\/|$)/)}
+function Bk(e,t){return t.test(e)}
+EOF
+python3 "$REPO_ROOT/enable-cowork.py" "$AUTOMOUNT_KNOWN" >"$AUTOMOUNT_OUT" 2>"$AUTOMOUNT_ERR"
+assert_grep "$AUTOMOUNT_OUT" 'no longer refused: /home, /network \(/net stays refused\)' "automount: reports the roots it dropped"
+refute_grep "$AUTOMOUNT_ERR" 'WARNING: .*automount-root' "automount: reviewed roots (net, home, network) raise no warning"
+
+AUTOMOUNT_NEW="$TMP/automount_new_root.js"
+cat > "$AUTOMOUNT_NEW" <<'EOF'
+"use strict";
+function ke(){let t=process.platform;if(t!==`darwin`&&t!==`win32`)return{status:`unsupported`,reason:`nope`};return{status:`supported`}}
+function Lk(e){return Bk(e,process.platform==="darwin"?/^\/(net|home|network|mnt)(\/|$)/:/^\/net(\/|$)/)}
+function Bk(e,t){return t.test(e)}
+EOF
+python3 "$REPO_ROOT/enable-cowork.py" "$AUTOMOUNT_NEW" >"$AUTOMOUNT_OUT" 2>"$AUTOMOUNT_ERR"
+_rc=$?
+assert_grep "$AUTOMOUNT_ERR" 'WARNING: .*not seen before: /mnt$' "automount: an unreviewed root is named in a warning on stderr"
+refute_grep "$AUTOMOUNT_ERR" '/home|/network' "automount: the warning names only the unreviewed root"
+assert_grep "$AUTOMOUNT_NEW" 'Bk\(e,/\^\\/net\(' "automount: an unreviewed root does not stop the patch"
+if [ "$_rc" = "0" ]; then
+  pass "automount: the warning does not change the exit code"
+else
+  fail "automount: an unreviewed root changed the exit code to $_rc"
+fi
+assert_parses "$AUTOMOUNT_NEW" "automount: new-root chunk parses after patching"
+
 # Marker-guarded: a second run must not touch a file it already patched.
 _before="$(cat "$AUTOMOUNT2")"
 python3 "$REPO_ROOT/enable-cowork.py" "$AUTOMOUNT2" >/dev/null 2>&1
