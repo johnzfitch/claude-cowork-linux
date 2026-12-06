@@ -23,11 +23,14 @@
 //
 // Layout inside the sandbox (bwrap starts from an empty root):
 //   /usr, /etc                read-only from the host; /bin, /lib... as on host
-//   /proc, /dev, /tmp         fresh; /tmp and /var/tmp are private tmpfs
-//   /sessions/<name>          HOME: private tmpfs, the shell's working dir
+//   /proc                     fresh
+//   /dev                      fresh and read-only; /dev/shm a capped tmpfs
+//   /tmp, /var/tmp            private, capped tmpfs
+//   /sessions/<name>          HOME: private, capped tmpfs; the working dir
 //   /sessions/<name>/mnt  ->  symlink to /bridge/mnt
 //   /bridge/mnt/<folder>      each connected folder, bound ro or rw by mode
 //   /run/<resolver dir>       only when network is on, so DNS resolves
+//   everything else           read-only (the root is remounted read-only last)
 // No real home directory, no session bus, no display, no agent sockets.
 // The environment is rebuilt from scratch (--clearenv).
 //
@@ -36,26 +39,48 @@
 // rights for caches and scratch files, and those must not leak onto an "rw"
 // folder mounted beneath it.
 //
+// Which folder gets mounted: the path the app sends must already be the real
+// path. The one difference allowed is the home prefix spelled as the passwd
+// home (/home/u) when the real home is elsewhere (/var/home/u); below it, no
+// component may be a symbolic link. Otherwise a chat with delete permission on
+// folder A could swap a connected A/sub for a link and have the next call
+// mount the link's target. Each folder is opened (O_PATH|O_NOFOLLOW) and
+// checked through /proc/self/fd, and bwrap binds the directory that open
+// descriptor holds (--bind-fd; bwrap re-checks the inode after mounting), so
+// a swap after the check can't redirect the mount.
+//
 // Deletes: Landlock, applied by a small Python helper inside the sandbox just
 // before it execs bash. "rw" folders get write/create/truncate but not
 // remove-file, remove-dir or cross-directory rename; "rwd" folders get
 // everything. If any folder is "rw" and Landlock or python3 is unavailable,
 // the spawn is refused rather than run without delete protection.
 //
-// Network: off (--unshare-net) unless the user opts in. Opt-ins live in
-// $XDG_CONFIG_HOME/claude-cowork/bridge.json, read on every spawn:
+// Network: off (--unshare-net) unless the user opts in. With it on, the
+// sandbox shares this computer's network namespace: it reaches the internet,
+// the LAN (a NAS, a router's admin page) and every service listening on
+// localhost (a local AI server, a TTS service on 127.0.0.1:3000). Abstract
+// Unix sockets live in the network namespace too; where the kernel offers
+// Landlock ABI 6 the helper scopes them, so the sandbox can't connect to ones
+// created outside it (an X11 or D-Bus abstract socket, for instance). Opt-ins
+// live in $XDG_CONFIG_HOME/claude-cowork/bridge.json, read on every spawn:
 //   { "network": true,
-//     "readOnlyFiles": ["~/.clasprc-medical.json"] }
+//     "readOnlyFiles": ["~/.clasprc.json"] }
 // readOnlyFiles are bound read-only at the same path under the sandbox HOME,
-// so `~/.clasprc-medical.json` still resolves for a tool run in the sandbox.
-// No connected folder may be, contain, or sit inside the opt-in file's folder,
-// the app's own state, this install, or the usual credential stores (see
-// PROTECTED_RELATIVE), so a chat can't edit its own opt-ins.
+// so `~/.clasprc.json` still resolves for a tool run in the sandbox.
+// Like folders, they must be real paths with no symbolic link below the home
+// prefix. No connected folder may be, contain, or sit inside the opt-in file's
+// folder, the app's own state, this install, the usual credential stores, or a
+// place where a written file later runs as the user (see PROTECTED_RELATIVE),
+// so a chat can't edit its own opt-ins or plant code for the next login.
+//
+// Size limits: each in-memory filesystem has a cap (constants below), so one
+// command can't fill RAM through /tmp. Processes' own memory and count are not
+// capped; that needs a cgroup, which this module does not set up.
 //
 // Differences from the VM that remain: Landlock refuses a delete with
 // "Permission denied" (EACCES), not "Operation not permitted"; there is no
 // per-host egress allowlist (network is all or nothing); and the sandbox's
-// PID 1 is bwrap, whose command line names the folders' host paths.
+// PID 1 is bwrap.
 
 const fs = require('fs');
 const os = require('os');
@@ -67,9 +92,30 @@ const BRIDGE_PATH = '/usr/local/bin:/usr/bin:/bin';
 const PYTHON_CANDIDATES = ['/usr/bin/python3', '/usr/libexec/platform-python'];
 const BASH_PATH = '/usr/bin/bash';
 
+// Size caps (bytes) for the sandbox's in-memory filesystems.
+const MIB = 1024 * 1024;
+const TMP_SIZE = 512 * MIB; //      /tmp
+const VAR_TMP_SIZE = 64 * MIB; //   /var/tmp
+const HOME_SIZE = 512 * MIB; //     /sessions, which holds the sandbox HOME
+const SHM_SIZE = 64 * MIB; //       /dev/shm
+
+// Bubblewrap options this plan uses and the release that added each (checked
+// in bubblewrap's git history): --remount-ro 0.1.2, --size 0.7.0,
+// --disable-userns 0.8.0, --bind-fd/--ro-bind-fd 0.10.0. The probe below
+// refuses device_bash on anything that lacks one of them.
+const MIN_BWRAP_VERSION = '0.10.0';
+
+// Linux open(2) flag, not exposed by Node: same value on x86_64 and aarch64.
+const O_PATH = fs.constants.O_PATH || 0o10000000;
+
+// Landlock ABI that added scoping of abstract Unix sockets.
+const LANDLOCK_SCOPE_ABI = 6;
+
 // Paths under the real home that a connected folder may not be, contain, or
 // sit inside. Credential stores, the desktop app's state, this compat layer's
-// install, logs and the bridge opt-in file itself.
+// install, logs and the bridge opt-in file itself; then places where a file
+// written now becomes code that runs later as the user: PATH directories,
+// login and session autostart, user services, shell startup.
 const PROTECTED_RELATIVE = [
   '.ssh', '.gnupg', '.aws', '.azure', '.kube', '.docker', '.password-store',
   '.pki', '.mozilla', '.local/share/keyrings', '.local/share/kwalletd',
@@ -79,6 +125,13 @@ const PROTECTED_RELATIVE = [
   '.config/claude-cowork', '.local/state/claude-cowork',
   '.local/share/claude-desktop', '.local/share/claude-cowork-linux',
   '.netrc', '.git-credentials',
+  // Runs later as the user.
+  'bin', '.local/bin', '.npm-global', '.pyenv',
+  '.local/lib', // npm-global packages (the Electron that launches this app), Python user site
+  '.config/autostart', '.config/autostart-scripts', '.config/plasma-workspace',
+  '.config/systemd', '.local/share/systemd', '.config/environment.d',
+  '.local/share/applications', '.local/share/dbus-1',
+  '.bashrc.d', '.config/fish',
 ];
 
 // Env the app may pass that is safe and useful inside the sandbox: the git
@@ -89,46 +142,56 @@ const ALLOWED_APP_ENV_RE = /^GIT_(OPTIONAL_LOCKS|CONFIG_COUNT|CONFIG_KEY_\d{1,2}
 // Landlock helper (runs inside the sandbox as `python3 -I -S -c HELPER spec`)
 // ---------------------------------------------------------------------------
 // Kept as a string so it needs no file on disk inside app.asar. Syscall
-// numbers 444-446 are the same on x86_64 and aarch64.
+// numbers 444-446 are the same on x86_64 and aarch64. Struct layouts are from
+// include/uapi/linux/landlock.h: landlock_ruleset_attr is three __u64
+// (handled_access_fs, handled_access_net since ABI 4, scoped since ABI 6);
+// landlock_path_beneath_attr is packed __u64 + __s32. Packed with struct, not
+// ctypes.Structure (Python 3.15 warns about packed Structures).
 const LANDLOCK_HELPER = String.raw`
 import ctypes, json, os, struct, sys
 spec = json.loads(sys.argv[1]); argv = sys.argv[2:]
 def die(msg):
     sys.stderr.write("[bridge-sandbox] " + msg + "\n"); sys.stderr.flush(); os._exit(126)
-if not spec.get("needed"):
+no_delete = spec.get("noDelete") or []
+scope_unix = bool(spec.get("scopeAbstractUnix"))
+if not no_delete and not scope_unix:
     os.execv(argv[0], argv)
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 abi = libc.syscall(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
-if abi < 1:
+if no_delete and abi < 1:
     die("delete protection needs Landlock, which this kernel does not offer (" + os.strerror(ctypes.get_errno()) + "); refusing to run with a read-write folder")
+if scope_unix and abi < 6:
+    die("the network is on but this kernel can't scope abstract Unix sockets (Landlock ABI " + str(max(abi, 0)) + ", needs 6); refusing to run")
 B = lambda n: 1 << n
 WRITE, RMDIR, RMFILE = B(1), B(4), B(5)
 MAKE = B(6) | B(7) | B(8) | B(9) | B(10) | B(11) | B(12)
 REFER = B(13) if abi >= 2 else 0
 TRUNC = B(14) if abi >= 3 else 0
-HANDLED = WRITE | RMDIR | RMFILE | MAKE | REFER | TRUNC
+HANDLED = (WRITE | RMDIR | RMFILE | MAKE | REFER | TRUNC) if no_delete else 0
 FULL = HANDLED
 NODELETE = WRITE | MAKE | TRUNC
 DEVICE = WRITE | TRUNC
-class Attr(ctypes.Structure):
-    _fields_ = [("handled_access_fs", ctypes.c_uint64)]
-attr = Attr(HANDLED)
-rfd = libc.syscall(444, ctypes.byref(attr), ctypes.c_size_t(ctypes.sizeof(attr)), ctypes.c_uint32(0))
+SCOPE_ABSTRACT_UNIX_SOCKET = 1
+if scope_unix:
+    attr = struct.pack("=QQQ", HANDLED, 0, SCOPE_ABSTRACT_UNIX_SOCKET)
+else:
+    attr = struct.pack("=Q", HANDLED)
+rfd = libc.syscall(444, ctypes.create_string_buffer(attr, len(attr)), ctypes.c_size_t(len(attr)), ctypes.c_uint32(0))
 if rfd < 0:
     die("landlock_create_ruleset failed: " + os.strerror(ctypes.get_errno()))
 def allow(p, rights):
     fd = os.open(p, os.O_PATH | os.O_CLOEXEC)
     try:
-        # struct landlock_path_beneath_attr is packed: u64 + s32, 12 bytes.
         rule = ctypes.create_string_buffer(struct.pack("=Qi", rights & HANDLED, fd), 12)
         if libc.syscall(445, ctypes.c_int(rfd), ctypes.c_int(1), rule, ctypes.c_uint32(0)) != 0:
             die("landlock_add_rule failed for " + p + ": " + os.strerror(ctypes.get_errno()))
     finally:
         os.close(fd)
-for p in spec.get("full", []): allow(p, FULL)
-for p in spec.get("noDelete", []): allow(p, NODELETE)
-for p in spec.get("device", []): allow(p, DEVICE)
+if no_delete:
+    for p in spec.get("full", []): allow(p, FULL)
+    for p in no_delete: allow(p, NODELETE)
+    for p in spec.get("device", []): allow(p, DEVICE)
 if libc.prctl(38, 1, 0, 0, 0) != 0:
     die("PR_SET_NO_NEW_PRIVS failed: " + os.strerror(ctypes.get_errno()))
 if libc.syscall(446, ctypes.c_int(rfd), ctypes.c_uint32(0)) != 0:
@@ -136,6 +199,9 @@ if libc.syscall(446, ctypes.c_int(rfd), ctypes.c_uint32(0)) != 0:
 os.close(rfd)
 os.execv(argv[0], argv)
 `;
+
+// Prints the kernel's Landlock ABI (0 or less: none). Run on the host.
+const LANDLOCK_ABI_PROBE = 'import ctypes;l=ctypes.CDLL(None,use_errno=True);l.syscall.restype=ctypes.c_long;print(l.syscall(444,None,ctypes.c_size_t(0),ctypes.c_uint32(1)))';
 
 // ---------------------------------------------------------------------------
 // Recognising a bridge spawn
@@ -177,6 +243,22 @@ const realFsOps = {
   exists: (p) => fs.existsSync(p),
   lstat: (p) => fs.lstatSync(p),
   readlink: (p) => fs.readlinkSync(p),
+  // Opens p without following a final symbolic link and reports what was
+  // opened: its kind and the kernel's path for it (/proc/self/fd), which has
+  // every link resolved. O_PATH needs no read permission and never blocks on
+  // a FIFO. The caller owns fd.
+  openNoFollow: (p) => {
+    const fd = fs.openSync(p, O_PATH | fs.constants.O_NOFOLLOW);
+    try {
+      const st = fs.fstatSync(fd);
+      const kind = st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other';
+      return { fd, kind, real: fs.readlinkSync('/proc/self/fd/' + fd) };
+    } catch (e) {
+      fs.closeSync(fd);
+      throw e;
+    }
+  },
+  close: (fd) => fs.closeSync(fd),
 };
 
 function within(child, parent) {
@@ -210,13 +292,47 @@ function normalizeMode(mode) {
   return mode === 'ro' || mode === 'rw' || mode === 'rwd' ? mode : 'ro';
 }
 
+// The real path a sent path must have: itself, except that a passwd-home
+// prefix (/home/u) is swapped for the real home (/var/home/u).
+function expectedRealPath(p, { realHome, passwdHome }) {
+  const normal = path.resolve('/', p);
+  if (passwdHome && passwdHome !== realHome && within(normal, passwdHome)) {
+    return realHome + normal.slice(passwdHome.length);
+  }
+  return normal;
+}
+
+const NEXT_CANDIDATE = new Set(['ENOENT', 'ENOTDIR']);
+
+// Opens the object the sent path names, provided its real path is exactly
+// the expected one and it is of the wanted kind ('dir' or 'file').
+// { fd, real } on success (caller closes fd); { missing: true } when nothing
+// is there (try another spelling); { refused: reason } otherwise.
+function openExact(sentPath, want, ctx) {
+  const expected = expectedRealPath(sentPath, ctx);
+  let opened;
+  try {
+    opened = ctx.fsops.openNoFollow(expected);
+  } catch (e) {
+    if (e && NEXT_CANDIDATE.has(e.code)) return { missing: true };
+    return { refused: 'cannot open (' + (e && e.code ? e.code : 'error') + ')' };
+  }
+  const close = () => { try { ctx.fsops.close(opened.fd); } catch (_) { /* already gone */ } };
+  if (opened.kind === 'symlink') { close(); return { refused: 'is a symbolic link' }; }
+  if (opened.real !== expected) { close(); return { refused: 'path contains a symbolic link' }; }
+  if (opened.kind !== want) { close(); return { missing: true, wrongKind: opened.kind }; }
+  return { fd: opened.fd, real: expected };
+}
+
 // additionalMounts as the app sends it: { name: { path, mode, optional } },
 // path root-relative ("var/home/u/proj") since Desktop 1.569; older builds
-// sent home-relative paths. Returns { mounts, failed }.
-function resolveBridgeMounts(additionalMounts, { realHome, fsops = realFsOps, log = () => {} }) {
+// sent home-relative paths. Returns { mounts, failed }; every mount carries an
+// open fd (O_PATH) that the caller must close.
+function resolveBridgeMounts(additionalMounts, { realHome, passwdHome = realHome, fsops = realFsOps, log = () => {} }) {
   const mounts = [];
   const failed = [];
   if (!additionalMounts || typeof additionalMounts !== 'object') return { mounts, failed };
+  const ctx = { realHome, passwdHome, fsops };
   for (const [name, info] of Object.entries(additionalMounts)) {
     const rel = info && typeof info === 'object' ? info.path : info;
     const mode = normalizeMode(info && typeof info === 'object' ? info.mode : undefined);
@@ -231,33 +347,36 @@ function resolveBridgeMounts(additionalMounts, { realHome, fsops = realFsOps, lo
       continue;
     }
     const candidates = path.isAbsolute(rel) ? [rel] : ['/' + rel, path.join(realHome, rel)];
-    let real = null;
+    let found = null;
+    let refused = null;
     for (const c of candidates) {
-      try {
-        const r = fsops.realpath(c);
-        if (fsops.stat(r).isDirectory()) { real = r; break; }
-      } catch (_) { /* try the next form */ }
+      const r = openExact(c, 'dir', ctx);
+      if (r.refused) { refused = r.refused; break; }
+      if (r.missing) continue;
+      found = r;
+      break;
     }
-    if (!real) {
-      log('mount ' + name + ' skipped (not a directory on this computer)');
+    if (!found) {
+      log('mount ' + name + (refused ? ' refused (' + refused + ')' : ' skipped (not a directory on this computer)'));
       failed.push(name);
       continue;
     }
-    const why = mountRefusal(real, realHome);
+    const why = mountRefusal(found.real, realHome);
     if (why) {
+      fsops.close(found.fd);
       log('mount ' + name + ' refused (' + why + ')');
       failed.push(name);
       continue;
     }
-    mounts.push({ name, hostPath: real, mode });
+    mounts.push({ name, hostPath: found.real, mode, fd: found.fd });
   }
   return { mounts, failed };
 }
 
 // $XDG_CONFIG_HOME/claude-cowork/bridge.json -> { network, readOnlyFiles }
-// readOnlyFiles resolved to [{ hostPath, homeRelative }]; anything invalid is
-// dropped with a log line, never widened.
-function loadBridgeOptions({ realHome, env = process.env, fsops = realFsOps, log = () => {} }) {
+// readOnlyFiles resolved to [{ hostPath, homeRelative, fd }] (caller closes
+// fd); anything invalid is dropped with a log line, never widened.
+function loadBridgeOptions({ realHome, passwdHome = realHome, env = process.env, fsops = realFsOps, log = () => {} }) {
   const base = env.XDG_CONFIG_HOME && path.isAbsolute(env.XDG_CONFIG_HOME)
     ? env.XDG_CONFIG_HOME : path.join(realHome, '.config');
   const file = path.join(base, 'claude-cowork', 'bridge.json');
@@ -272,27 +391,32 @@ function loadBridgeOptions({ realHome, env = process.env, fsops = realFsOps, log
   result.source = file;
   result.network = cfg && cfg.network === true;
   const list = cfg && Array.isArray(cfg.readOnlyFiles) ? cfg.readOnlyFiles : [];
+  const ctx = { realHome, passwdHome, fsops };
   for (const entry of list) {
-    if (typeof entry !== 'string') continue;
+    if (typeof entry !== 'string' || entry === '') continue;
     const expanded = entry === '~' || entry.startsWith('~/') ? path.join(realHome, entry.slice(2)) : entry;
-    let real;
-    try { real = fsops.realpath(expanded); } catch (_) {
-      log('readOnlyFiles: ' + entry + ' not found; skipped');
+    if (!path.isAbsolute(expanded) || expanded.split('/').includes('..')) {
+      log('readOnlyFiles: ' + entry + ' is not an absolute or ~/ path; skipped');
       continue;
     }
-    let st;
-    try { st = fsops.stat(real); } catch (_) { continue; }
-    if (!st.isFile()) { log('readOnlyFiles: ' + entry + ' is not a file; skipped'); continue; }
+    const r = openExact(expanded, 'file', ctx);
+    if (r.refused) { log('readOnlyFiles: ' + entry + ' ' + r.refused + '; skipped'); continue; }
+    if (r.missing) {
+      log('readOnlyFiles: ' + entry + (r.wrongKind ? ' is not a file' : ' not found') + '; skipped');
+      continue;
+    }
+    const real = r.real;
     if (!within(real, realHome) || real === realHome) {
+      fsops.close(r.fd);
       log('readOnlyFiles: ' + entry + ' is outside the home folder; skipped');
       continue;
     }
-    const homeRelative = path.relative(realHome, real);
     if (within(real, path.join(realHome, '.config/Claude')) || within(real, path.dirname(file))) {
+      fsops.close(r.fd);
       log('readOnlyFiles: ' + entry + ' is app state; skipped');
       continue;
     }
-    result.readOnlyFiles.push({ hostPath: real, homeRelative });
+    result.readOnlyFiles.push({ hostPath: real, homeRelative: path.relative(realHome, real), fd: r.fd });
   }
   return result;
 }
@@ -331,11 +455,19 @@ function resolverDir(fsops = realFsOps) {
 // ---------------------------------------------------------------------------
 // The plan (pure given its inputs)
 // ---------------------------------------------------------------------------
+// mounts and options.readOnlyFiles carry open host fds; the plan passes them
+// to bwrap as fds 3, 4, ... (plan.passFds, in that order) and binds by fd.
 function buildBridgeSandbox({
   processName, script, mounts, options, appEnv,
-  user, lang, python, roots, resolver,
+  user, lang, python, roots, resolver, scopeAbstractUnix = false,
 }) {
   const home = '/sessions/' + processName;
+  const passFds = [];
+  const childFd = (hostFd, what) => {
+    if (!Number.isInteger(hostFd) || hostFd < 0) throw new Error('internal: no open descriptor for ' + what);
+    passFds.push(hostFd);
+    return String(2 + passFds.length);
+  };
   const args = [
     '--unshare-user', '--disable-userns',
     '--unshare-pid', '--unshare-ipc', '--unshare-uts', '--unshare-cgroup-try',
@@ -349,23 +481,30 @@ function buildBridgeSandbox({
     if (r.kind === 'symlink') args.push('--symlink', r.target, r.path);
     else args.push('--ro-bind', r.path, r.path);
   }
-  args.push('--proc', '/proc', '--dev', '/dev', '--tmpfs', '/tmp', '--dir', '/var', '--tmpfs', '/var/tmp', '--dir', '/run');
+  args.push('--proc', '/proc', '--dev', '/dev',
+    '--size', String(SHM_SIZE), '--tmpfs', '/dev/shm', '--remount-ro', '/dev',
+    '--size', String(TMP_SIZE), '--tmpfs', '/tmp',
+    '--dir', '/var', '--size', String(VAR_TMP_SIZE), '--tmpfs', '/var/tmp',
+    '--dir', '/run');
   if (options.network && resolver) args.push('--ro-bind', resolver, resolver);
 
-  args.push('--tmpfs', '/sessions', '--dir', home);
+  args.push('--size', String(HOME_SIZE), '--tmpfs', '/sessions', '--dir', home);
   args.push('--dir', BRIDGE_MOUNT_ROOT, '--symlink', BRIDGE_MOUNT_ROOT, home + '/mnt');
-  const full = [home, '/tmp', '/var/tmp'];
+  const full = [home, '/tmp', '/var/tmp', '/dev/shm'];
   const noDelete = [];
   for (const m of mounts) {
     const dest = BRIDGE_MOUNT_ROOT + '/' + m.name;
-    args.push(m.mode === 'ro' ? '--ro-bind' : '--bind', m.hostPath, dest);
+    args.push(m.mode === 'ro' ? '--ro-bind-fd' : '--bind-fd', childFd(m.fd, 'folder ' + m.name), dest);
     if (m.mode === 'rwd') full.push(dest);
     else if (m.mode === 'rw') noDelete.push(dest);
   }
   for (const f of options.readOnlyFiles || []) {
     const dest = path.join(home, f.homeRelative);
-    args.push('--dir', path.dirname(dest), '--ro-bind', f.hostPath, dest);
+    args.push('--dir', path.dirname(dest), '--ro-bind-fd', childFd(f.fd, 'file ~/' + f.homeRelative), dest);
   }
+  // Last setup step: nothing else on the sandbox's root may be written
+  // (it is an uncapped tmpfs holding /var, /run, /bridge).
+  args.push('--remount-ro', '/');
   args.push('--chdir', home);
 
   const env = {
@@ -383,9 +522,12 @@ function buildBridgeSandbox({
   }
   for (const [k, v] of Object.entries(env)) args.push('--setenv', k, v);
 
-  const needLandlock = noDelete.length > 0;
-  const landlockSpec = { needed: needLandlock, full, noDelete, device: ['/dev', '/proc'] };
-  if (needLandlock) {
+  const scope = !!(scopeAbstractUnix && options.network);
+  const deleteGuard = noDelete.length > 0;
+  const needHelper = deleteGuard || scope;
+  if (needHelper && !python) throw new Error('internal: the Landlock helper needs python3');
+  const landlockSpec = { noDelete, full, device: ['/dev', '/proc'], scopeAbstractUnix: scope };
+  if (needHelper) {
     args.push('--', python, '-I', '-S', '-c', LANDLOCK_HELPER, JSON.stringify(landlockSpec), BASH_PATH, '-c', script);
   } else {
     args.push('--', BASH_PATH, '-c', script);
@@ -393,57 +535,165 @@ function buildBridgeSandbox({
   return {
     command: 'bwrap',
     args,
+    passFds,
     summary: {
       home,
       network: !!options.network,
-      landlock: needLandlock,
+      landlock: deleteGuard,
+      scopedAbstractUnix: scope,
       mounts: mounts.map((m) => m.name + ':' + m.mode),
       readOnlyFiles: (options.readOnlyFiles || []).map((f) => '~/' + f.homeRelative),
     },
   };
 }
 
+// ---------------------------------------------------------------------------
+// Host probes (cached for the life of the process)
+// ---------------------------------------------------------------------------
+
+function firstLine(s) {
+  return String(s || '').split('\n').map((l) => l.trim()).find(Boolean) || '';
+}
+
+let cachedProbe = null;
+
+// Runs the same bwrap options a real call uses (one read-only folder bound by
+// fd, `true` as the script). { ok: true } or { ok: false, reason }. Only a
+// success is cached, so a fixed machine works without restarting the app.
+function probeBridgeSandbox({ spawnSync = require('child_process').spawnSync, fsops = realFsOps, refresh = false } = {}) {
+  if (cachedProbe && !refresh) return cachedProbe;
+  let probeFd = null;
+  let result;
+  try {
+    probeFd = fsops.openNoFollow('/').fd;
+    const plan = buildBridgeSandbox({
+      processName: 'rcw-probe', script: 'true',
+      mounts: [{ name: 'probe', hostPath: '/', mode: 'ro', fd: probeFd }],
+      options: { network: false, readOnlyFiles: [] },
+      appEnv: {}, user: 'probe', lang: 'C.UTF-8', python: null,
+      roots: rootEntries(fsops), resolver: null,
+    });
+    const r = spawnSync(plan.command, plan.args, {
+      stdio: ['ignore', 'ignore', 'pipe', ...plan.passFds],
+      encoding: 'utf8', timeout: 15000, cwd: '/', env: { PATH: '/usr/bin:/bin' },
+    });
+    if (r.error && r.error.code === 'ENOENT') {
+      result = { ok: false, reason: 'bubblewrap (bwrap) is not installed' };
+    } else if (r.error || r.status !== 0) {
+      const why = firstLine(r.stderr) || (r.error ? r.error.message : 'exit ' + r.status);
+      result = { ok: false, reason: 'bubblewrap ' + MIN_BWRAP_VERSION + ' or newer with unprivileged user namespaces is needed, and the probe failed: ' + why };
+    } else {
+      result = { ok: true };
+    }
+  } catch (e) {
+    result = { ok: false, reason: 'the sandbox probe could not run: ' + (e && e.message ? e.message : String(e)) };
+  } finally {
+    if (probeFd !== null) { try { fsops.close(probeFd); } catch (_) { /* gone */ } }
+  }
+  cachedProbe = result.ok ? result : null;
+  return result;
+}
+
+let cachedAbi;
+
+// The kernel's Landlock ABI version, asked through python3 on the host; 0 if
+// Landlock or python3 is unavailable.
+function probeLandlockAbi(python, { spawnSync = require('child_process').spawnSync } = {}) {
+  if (!python) return 0;
+  if (cachedAbi !== undefined) return cachedAbi;
+  let abi = 0;
+  try {
+    const r = spawnSync(python, ['-I', '-S', '-c', LANDLOCK_ABI_PROBE], { encoding: 'utf8', timeout: 10000, env: { PATH: '/usr/bin:/bin' } });
+    const n = Number(String(r.stdout || '').trim());
+    if (Number.isInteger(n) && n > 0) abi = n;
+  } catch (_) { /* treat as no Landlock */ }
+  cachedAbi = abi;
+  return abi;
+}
+
+// ---------------------------------------------------------------------------
 // Host-side wrapper: resolve everything, then build. Throws with a message a
-// user can act on when the sandbox can't be built; never falls back.
+// user can act on when the sandbox can't be built; never falls back. The
+// returned plan holds open fds: spawn with stdio [..., ...plan.passFds], then
+// call plan.release() (also on any error).
+// ---------------------------------------------------------------------------
 function planBridgeSpawn({
   processName, script, additionalMounts, appEnv,
   homedir = global.__coworkPasswdHomedir || os.userInfo().homedir,
-  env = process.env, fsops = realFsOps, bwrapAvailable, log = () => {},
+  env = process.env, fsops = realFsOps,
+  sandboxProbe = probeBridgeSandbox, landlockAbi, log = () => {},
 }) {
-  if (typeof bwrapAvailable === 'function' && !bwrapAvailable()) {
-    throw new Error('device_bash needs bubblewrap (bwrap), which is missing or cannot create namespaces here; refusing to run it unsandboxed');
+  const probe = sandboxProbe();
+  if (!probe || !probe.ok) {
+    throw new Error('device_bash runs only inside its sandbox, which can\'t be built here: '
+      + ((probe && probe.reason) || 'bubblewrap (bwrap) is missing or cannot create namespaces'));
   }
   let realHome;
   try { realHome = fsops.realpath(homedir); } catch (_) { realHome = homedir; }
-  const { mounts, failed } = resolveBridgeMounts(additionalMounts, { realHome, fsops, log });
-  const options = loadBridgeOptions({ realHome, env, fsops, log });
-  const needsPython = mounts.some((m) => m.mode === 'rw');
-  const python = needsPython ? findPython(fsops) : null;
-  if (needsPython && !python) {
-    throw new Error('device_bash delete protection needs python3 at /usr/bin/python3; refusing to run with a read-write folder');
+  const opened = [];
+  const release = () => {
+    while (opened.length) {
+      const fd = opened.pop();
+      try { fsops.close(fd); } catch (_) { /* already closed */ }
+    }
+  };
+  try {
+    const { mounts, failed } = resolveBridgeMounts(additionalMounts, { realHome, passwdHome: homedir, fsops, log });
+    for (const m of mounts) opened.push(m.fd);
+    const options = loadBridgeOptions({ realHome, passwdHome: homedir, env, fsops, log });
+    for (const f of options.readOnlyFiles) opened.push(f.fd);
+
+    const python = findPython(fsops);
+    const needsDeleteGuard = mounts.some((m) => m.mode === 'rw');
+    if (needsDeleteGuard && !python) {
+      throw new Error('device_bash delete protection needs python3 at /usr/bin/python3; refusing to run with a read-write folder');
+    }
+    let scopeAbstractUnix = false;
+    if (options.network) {
+      const abi = typeof landlockAbi === 'number' ? landlockAbi : probeLandlockAbi(python);
+      scopeAbstractUnix = abi >= LANDLOCK_SCOPE_ABI && !!python;
+      if (!scopeAbstractUnix) {
+        log('network is on but abstract Unix sockets are not scoped (needs Landlock ABI '
+          + LANDLOCK_SCOPE_ABI + ' and python3; this kernel offers ABI ' + (abi > 0 ? abi : 'none') + ')');
+      }
+    }
+    let user = 'user';
+    try { user = os.userInfo().username || user; } catch (_) { /* keep default */ }
+    const plan = buildBridgeSandbox({
+      processName, script, mounts, options, appEnv,
+      user, lang: env.LANG, python, scopeAbstractUnix,
+      roots: rootEntries(fsops), resolver: resolverDir(fsops),
+    });
+    plan.failedMounts = failed;
+    plan.optionsSource = options.source;
+    plan.release = release;
+    return plan;
+  } catch (e) {
+    release();
+    throw e;
   }
-  let user = 'user';
-  try { user = os.userInfo().username || user; } catch (_) { /* keep default */ }
-  const plan = buildBridgeSandbox({
-    processName, script, mounts, options, appEnv,
-    user, lang: env.LANG, python,
-    roots: rootEntries(fsops), resolver: resolverDir(fsops),
-  });
-  plan.failedMounts = failed;
-  plan.optionsSource = options.source;
-  return plan;
 }
 
 module.exports = {
   BRIDGE_MOUNT_ROOT,
   BRIDGE_PROCESS_NAME_RE,
+  HOME_SIZE,
   LANDLOCK_HELPER,
+  LANDLOCK_SCOPE_ABI,
+  MIN_BWRAP_VERSION,
   PROTECTED_RELATIVE,
+  SHM_SIZE,
+  TMP_SIZE,
+  VAR_TMP_SIZE,
   buildBridgeSandbox,
   classifyBridgeSpawn,
+  expectedRealPath,
   isBridgeProcessName,
   loadBridgeOptions,
   mountRefusal,
   planBridgeSpawn,
+  probeBridgeSandbox,
+  probeLandlockAbi,
+  realFsOps,
   resolveBridgeMounts,
 };

@@ -49,8 +49,8 @@ const { createSessionStore } = require('../../../../cowork/session_store.js');
 const { createSessionsApi } = require('../../../../cowork/sessions_api.js');
 const { createSessionOrchestrator } = require('../../../../cowork/session_orchestrator.js');
 const { redactCredentials, redactHomeDir } = require('../../../../cowork/credential_classifier.js');
-const { wrapWithBwrap, isBwrapAvailable } = require('../../../../cowork/process_manager.js');
-const { classifyBridgeSpawn, planBridgeSpawn } = require('../../../../cowork/bridge_sandbox.js');
+const { wrapWithBwrap } = require('../../../../cowork/process_manager.js');
+const { classifyBridgeSpawn, planBridgeSpawn, probeBridgeSandbox } = require('../../../../cowork/bridge_sandbox.js');
 const {
   extractCliSessionId,
   getIgnoredSdkMessageType,
@@ -1695,7 +1695,7 @@ class SwiftAddonStub extends EventEmitter {
           script: bridgeSpawn.script,
           additionalMounts,
           appEnv: envVars,
-          bwrapAvailable: isBwrapAvailable,
+          sandboxProbe: probeBridgeSandbox,
           log: (m) => trace('[bridge-sandbox] ' + redactHomeDir(String(m))),
         });
       } catch (e) {
@@ -1705,15 +1705,20 @@ class SwiftAddonStub extends EventEmitter {
     let command;
     let args;
     let failedMounts = [];
+    // The plan binds folders by open descriptor; bwrap gets them as fds 3...
+    let extraFds = [];
     if (plan) {
       const s = plan.summary;
       trace('[bridge-sandbox] ' + processName + ' mounts=' + (s.mounts.join(',') || '(none)')
-        + ' network=' + (s.network ? 'on' : 'off') + ' deleteGuard=' + (s.landlock ? 'landlock' : 'n/a')
+        + ' network=' + (s.network ? 'on' : 'off')
+        + (s.network ? ' abstractUnixSockets=' + (s.scopedAbstractUnix ? 'scoped' : 'not-scoped') : '')
+        + ' deleteGuard=' + (s.landlock ? 'landlock' : 'n/a')
         + ' readOnlyFiles=' + (s.readOnlyFiles.join(',') || '(none)')
         + ' failedMounts=' + (plan.failedMounts.join(',') || '(none)'));
       command = plan.command;
       args = plan.args;
       failedMounts = plan.failedMounts;
+      extraFds = plan.passFds;
     } else {
       trace('[bridge-sandbox] refused ' + processName + ': ' + refusal);
       console.warn('[bridge-sandbox] refused device_bash: ' + refusal);
@@ -1734,11 +1739,15 @@ class SwiftAddonStub extends EventEmitter {
       proc = nodeSpawn(command, args, {
         cwd: '/',
         env: { PATH: '/usr/bin:/bin', LANG: process.env.LANG || 'C.UTF-8' },
-        stdio: ['pipe', 'pipe', 'pipe'],
+        stdio: ['pipe', 'pipe', 'pipe', ...extraFds],
       });
     } catch (e) {
       this._processStates.delete(id);
       return Promise.reject(Object.assign(new Error('bridge sandbox failed to start: ' + e.message), { failedMounts: [] }));
+    } finally {
+      // bwrap holds its own copies now (or never started); ours must not
+      // leak in this long-lived process.
+      if (plan) plan.release();
     }
     this._processes.set(id, proc);
     this._attachProcessListeners(processState, proc);

@@ -13,6 +13,7 @@
 const test = require('node:test');
 const assert = require('node:assert/strict');
 const fs = require('fs');
+const net = require('net');
 const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
@@ -25,6 +26,7 @@ const bs = require(path.join(REPO, 'stubs', 'cowork', 'bridge_sandbox.js'));
 // ---------------------------------------------------------------------------
 function fakeFs({ dirs = [], files = {}, links = {} } = {}) {
   const d = new Set(dirs);
+  const has = (p) => Object.prototype.hasOwnProperty.call(files, p);
   // Follows links on any prefix (/home/u/proj with /home -> /var/home).
   const resolve = (p) => {
     let cur = path.resolve(p);
@@ -37,20 +39,40 @@ function fakeFs({ dirs = [], files = {}, links = {} } = {}) {
   };
   const statOf = (p) => {
     if (d.has(p)) return { isDirectory: () => true, isFile: () => false, isSymbolicLink: () => false };
-    if (Object.prototype.hasOwnProperty.call(files, p)) return { isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false };
+    if (has(p)) return { isDirectory: () => false, isFile: () => true, isSymbolicLink: () => false };
     const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e;
   };
+  const open = new Set();
+  let nextFd = 100;
   return {
     realpath: (p) => { const r = resolve(p); statOf(r); return r; },
     stat: (p) => statOf(resolve(p)),
     lstat: (p) => (links[p] ? { isSymbolicLink: () => true, isDirectory: () => false } : statOf(p)),
     readlink: (p) => links[p],
-    readFile: (p) => { if (!Object.prototype.hasOwnProperty.call(files, p)) { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; } return files[p]; },
-    exists: (p) => d.has(p) || Object.prototype.hasOwnProperty.call(files, p),
+    readFile: (p) => { if (!has(p)) { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; } return files[p]; },
+    exists: (p) => d.has(p) || has(p),
+    // Like the real one: links in all but the last component are followed,
+    // a final link is opened as itself, `real` is the resolved path.
+    openNoFollow: (p) => {
+      const abs = path.resolve(p);
+      const parent = resolve(path.dirname(abs));
+      const full = abs === '/' ? '/' : path.join(parent, path.basename(abs));
+      let kind;
+      if (links[full]) kind = 'symlink';
+      else if (d.has(full)) kind = 'dir';
+      else if (has(full)) kind = 'file';
+      else { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; }
+      const fd = nextFd++;
+      open.add(fd);
+      return { fd, kind, real: full };
+    },
+    close: (fd) => { if (!open.delete(fd)) throw new Error('EBADF ' + fd); },
+    openFds: () => [...open],
   };
 }
 
 const HOME = '/var/home/u';
+const ok = () => ({ ok: true });
 
 // ---------------------------------------------------------------------------
 // Recognising a bridge spawn
@@ -78,7 +100,9 @@ test('classifyBridgeSpawn: anything else claiming an rcw- name is refused, not r
 // ---------------------------------------------------------------------------
 // Mount resolution
 // ---------------------------------------------------------------------------
-test('resolveBridgeMounts: root-relative paths (Desktop >= 1.569) resolve; modes kept; unknown mode -> ro', () => {
+const strip = (mounts) => mounts.map(({ fd, ...rest }) => rest);
+
+test('resolveBridgeMounts: root-relative paths (Desktop >= 1.569) resolve; modes kept; unknown mode -> ro; each holds an open fd', () => {
   const fsops = fakeFs({ dirs: [HOME + '/proj', HOME + '/docs', HOME + '/odd'] });
   const { mounts, failed } = bs.resolveBridgeMounts({
     proj: { path: 'var/home/u/proj', mode: 'rw' },
@@ -86,17 +110,36 @@ test('resolveBridgeMounts: root-relative paths (Desktop >= 1.569) resolve; modes
     odd: { path: 'var/home/u/odd', mode: 'weird' },
   }, { realHome: HOME, fsops });
   assert.deepEqual(failed, []);
-  assert.deepEqual(mounts, [
+  assert.deepEqual(strip(mounts), [
     { name: 'proj', hostPath: HOME + '/proj', mode: 'rw' },
     { name: 'docs', hostPath: HOME + '/docs', mode: 'rwd' },
     { name: 'odd', hostPath: HOME + '/odd', mode: 'ro' },
   ]);
+  assert.deepEqual(fsops.openFds().sort(), mounts.map((m) => m.fd).sort());
 });
 
-test('resolveBridgeMounts: /home -> /var/home symlink resolves to the real path', () => {
+test('resolveBridgeMounts: the passwd home spelling (/home/u) is accepted where the real home is /var/home/u', () => {
   const fsops = fakeFs({ dirs: [HOME + '/proj'], links: { '/home': '/var/home' } });
-  const { mounts } = bs.resolveBridgeMounts({ proj: { path: 'home/u/proj', mode: 'rw' } }, { realHome: HOME, fsops });
+  const { mounts, failed } = bs.resolveBridgeMounts({ proj: { path: 'home/u/proj', mode: 'rw' } }, { realHome: HOME, passwdHome: '/home/u', fsops });
+  assert.deepEqual(failed, []);
   assert.equal(mounts[0].hostPath, HOME + '/proj');
+});
+
+test('resolveBridgeMounts: a symbolic link anywhere below the home prefix is refused, and its fd closed', () => {
+  const fsops = fakeFs({
+    dirs: [HOME + '/A', HOME + '/A/real', HOME + '/A/real/deep', HOME + '/secret', '/var/mnt/nas'],
+    links: { '/home': '/var/home', [HOME + '/A/sub']: HOME + '/secret', [HOME + '/A/mid']: HOME + '/A/real', '/mnt': '/var/mnt' },
+  });
+  const { mounts, failed } = bs.resolveBridgeMounts({
+    A: { path: 'var/home/u/A', mode: 'rwd' },
+    sub: { path: 'var/home/u/A/sub', mode: 'rw' }, //        the link itself
+    viaHome: { path: 'home/u/A/sub', mode: 'rw' }, //        same link, passwd spelling
+    deep: { path: 'var/home/u/A/mid/deep', mode: 'ro' }, //  a link in the middle
+    nas: { path: 'mnt/nas', mode: 'ro' }, //                  a root link that isn't the home prefix
+  }, { realHome: HOME, passwdHome: '/home/u', fsops });
+  assert.deepEqual(mounts.map((m) => m.name), ['A']);
+  assert.deepEqual(failed.sort(), ['deep', 'nas', 'sub', 'viaHome']);
+  assert.deepEqual(fsops.openFds(), [mounts[0].fd], 'refused mounts leave no fd open');
 });
 
 test('resolveBridgeMounts: home-relative paths from older builds still resolve', () => {
@@ -105,19 +148,31 @@ test('resolveBridgeMounts: home-relative paths from older builds still resolve',
   assert.equal(mounts[0].hostPath, HOME + '/proj');
 });
 
-test('resolveBridgeMounts: home itself, shallow roots and protected locations are refused', () => {
-  const fsops = fakeFs({ dirs: [HOME, '/var/home', HOME + '/.ssh', HOME + '/.config', HOME + '/.local/share/claude-desktop/stubs', HOME + '/.config/claude-cowork', HOME + '/ok'] });
-  const { mounts, failed } = bs.resolveBridgeMounts({
+test('resolveBridgeMounts: home itself, shallow roots, protected locations and run-later folders are refused', () => {
+  const runLater = ['.local/bin', '.config/autostart', '.config/systemd', '.config/environment.d',
+    '.config/plasma-workspace', '.local/share/applications', '.bashrc.d', '.config/fish', 'bin',
+    '.local/lib', '.pyenv', '.npm-global', '.config/autostart-scripts', '.local/share/systemd', '.local/share/dbus-1'];
+  const fsops = fakeFs({
+    dirs: [HOME, '/var/home', HOME + '/.ssh', HOME + '/.config', HOME + '/.local/share/claude-desktop/stubs',
+      HOME + '/.config/claude-cowork', HOME + '/ok', HOME + '/.local', HOME + '/.config/systemd/user',
+      ...runLater.map((r) => HOME + '/' + r)],
+  });
+  const req = {
     home: { path: 'var/home/u', mode: 'rw' },
     shallow: { path: 'var/home', mode: 'ro' },
     ssh: { path: 'var/home/u/.ssh', mode: 'ro' },
     config: { path: 'var/home/u/.config', mode: 'rw' },
     install: { path: 'var/home/u/.local/share/claude-desktop/stubs', mode: 'rw' },
     optin: { path: 'var/home/u/.config/claude-cowork', mode: 'rw' },
+    local: { path: 'var/home/u/.local', mode: 'rw' }, //                  contains .local/bin
+    units: { path: 'var/home/u/.config/systemd/user', mode: 'rw' }, //    inside .config/systemd
     ok: { path: 'var/home/u/ok', mode: 'rw' },
-  }, { realHome: HOME, fsops });
+  };
+  runLater.forEach((r, i) => { req['run' + i] = { path: (HOME + '/' + r).slice(1), mode: 'rw' }; });
+  const { mounts, failed } = bs.resolveBridgeMounts(req, { realHome: HOME, fsops });
   assert.deepEqual(mounts.map((m) => m.name), ['ok']);
-  assert.deepEqual(failed.sort(), ['config', 'home', 'install', 'optin', 'shallow', 'ssh']);
+  assert.equal(failed.length, Object.keys(req).length - 1);
+  for (const r of runLater) assert.ok(bs.PROTECTED_RELATIVE.includes(r), r);
 });
 
 test('resolveBridgeMounts: the app\'s own per-chat scratch folder is allowed, nothing else in ~/.config/Claude', () => {
@@ -142,6 +197,16 @@ test('resolveBridgeMounts: traversal, bad names and missing folders fail without
   }, { realHome: HOME, fsops });
   assert.deepEqual(mounts, []);
   assert.equal(failed.length, 3);
+  assert.deepEqual(fsops.openFds(), []);
+});
+
+test('expectedRealPath: only the passwd home prefix is rewritten', () => {
+  const ctx = { realHome: HOME, passwdHome: '/home/u' };
+  assert.equal(bs.expectedRealPath('/home/u/proj/', ctx), HOME + '/proj');
+  assert.equal(bs.expectedRealPath('/home/u', ctx), HOME);
+  assert.equal(bs.expectedRealPath('/home/uv/proj', ctx), '/home/uv/proj');
+  assert.equal(bs.expectedRealPath('/mnt/nas', ctx), '/mnt/nas');
+  assert.equal(bs.expectedRealPath(HOME + '/x', { realHome: HOME, passwdHome: HOME }), HOME + '/x');
 });
 
 // ---------------------------------------------------------------------------
@@ -153,20 +218,24 @@ test('loadBridgeOptions: no file means no network and no extra files', () => {
   assert.deepEqual(r.readOnlyFiles, []);
 });
 
-test('loadBridgeOptions: network must be literally true; files must be real files inside home and not app state', () => {
+test('loadBridgeOptions: network must be literally true; files must be real files inside home, not links, not app state', () => {
   const cfg = HOME + '/.config/claude-cowork/bridge.json';
   const fsops = fakeFs({
-    dirs: [HOME + '/dir'],
+    dirs: [HOME + '/dir', HOME + '/proj'],
     files: {
-      [cfg]: JSON.stringify({ network: 'yes', readOnlyFiles: ['~/.clasprc-medical.json', '~/dir', '/etc/passwd', '~/.config/Claude/config.json', '~/missing', 42] }),
-      [HOME + '/.clasprc-medical.json']: '{}',
+      [cfg]: JSON.stringify({ network: 'yes', readOnlyFiles: ['~/.clasprc.json', '~/dir', '/etc/passwd', '~/.config/Claude/config.json', '~/missing', 42, '~/proj/token', 'relative.json'] }),
+      [HOME + '/.clasprc.json']: '{}',
       '/etc/passwd': '',
       [HOME + '/.config/Claude/config.json']: '{}',
+      [HOME + '/.ssh/id_ed25519']: 'key',
     },
+    // A chat with delete rights on ~/proj swapped its token for a link to a key.
+    links: { [HOME + '/proj/token']: HOME + '/.ssh/id_ed25519' },
   });
   const r = bs.loadBridgeOptions({ realHome: HOME, env: {}, fsops });
   assert.equal(r.network, false);
-  assert.deepEqual(r.readOnlyFiles, [{ hostPath: HOME + '/.clasprc-medical.json', homeRelative: '.clasprc-medical.json' }]);
+  assert.deepEqual(r.readOnlyFiles.map(({ fd, ...rest }) => rest), [{ hostPath: HOME + '/.clasprc.json', homeRelative: '.clasprc.json' }]);
+  assert.deepEqual(fsops.openFds(), [r.readOnlyFiles[0].fd]);
 });
 
 test('loadBridgeOptions: XDG_CONFIG_HOME is honoured; malformed JSON falls back to defaults', () => {
@@ -184,9 +253,9 @@ function plan(overrides = {}) {
     processName: 'rcw-abc',
     script: 'echo hi',
     mounts: [
-      { name: 'proj', hostPath: HOME + '/proj', mode: 'rw' },
-      { name: 'docs', hostPath: HOME + '/docs', mode: 'ro' },
-      { name: 'scratch', hostPath: HOME + '/scratch', mode: 'rwd' },
+      { name: 'proj', hostPath: HOME + '/proj', mode: 'rw', fd: 10 },
+      { name: 'docs', hostPath: HOME + '/docs', mode: 'ro', fd: 11 },
+      { name: 'scratch', hostPath: HOME + '/scratch', mode: 'rwd', fd: 12 },
     ],
     options: { network: false, readOnlyFiles: [] },
     appEnv: { GIT_OPTIONAL_LOCKS: '0', DBUS_SESSION_BUS_ADDRESS: 'unix:path=/run/user/1000/bus', LD_PRELOAD: '/x.so' },
@@ -203,17 +272,20 @@ function pairs(args, flag) {
   return out;
 }
 
+function setup(args) {
+  return args.slice(0, args.indexOf('--'));
+}
+
 test('plan: empty root, no host home, cleared env, private namespaces, no network by default', () => {
   const { command, args } = plan();
   assert.equal(command, 'bwrap');
   for (const f of ['--unshare-user', '--disable-userns', '--unshare-pid', '--unshare-ipc', '--unshare-net', '--new-session', '--die-with-parent', '--clearenv']) {
     assert.ok(args.includes(f), f);
   }
-  const sep = args.indexOf('--');
-  const before = args.slice(0, sep);
-  assert.ok(!before.includes('/'), 'host root is never bound');
+  const before = setup(args);
+  assert.ok(!before.includes('/') || before[before.indexOf('/') - 1] === '--remount-ro', 'host root is never bound');
   assert.ok(!before.some((a) => typeof a === 'string' && a.startsWith('/home')), 'no /home');
-  assert.ok(!pairs(before, '--ro-bind').some(([src]) => src === '/var/home' || src === HOME), 'no real home');
+  assert.ok(!before.some((a) => typeof a === 'string' && a.startsWith(HOME)), 'no host home path on the command line');
   const setenv = pairs(before, '--setenv').map(([k]) => k);
   assert.ok(setenv.includes('GIT_OPTIONAL_LOCKS'));
   assert.ok(!setenv.includes('DBUS_SESSION_BUS_ADDRESS'));
@@ -222,14 +294,42 @@ test('plan: empty root, no host home, cleared env, private namespaces, no networ
   assert.ok(!before.includes('/run/systemd/resolve'), 'resolver only bound with network on');
 });
 
-test('plan: folders at /bridge/mnt/<name> by mode, reached from $HOME/mnt', () => {
-  const { args } = plan();
-  const sep = args.indexOf('--');
-  const before = args.slice(0, sep);
-  assert.deepEqual(pairs(before, '--bind'), [[HOME + '/proj', '/bridge/mnt/proj'], [HOME + '/scratch', '/bridge/mnt/scratch']]);
-  assert.ok(pairs(before, '--ro-bind').some(([s, d]) => s === HOME + '/docs' && d === '/bridge/mnt/docs'));
+test('plan: folders bound by open fd at /bridge/mnt/<name> by mode, reached from $HOME/mnt', () => {
+  const { args, passFds } = plan();
+  const before = setup(args);
+  assert.deepEqual(passFds, [10, 11, 12], 'host fds passed in mount order');
+  assert.deepEqual(pairs(before, '--bind-fd'), [['3', '/bridge/mnt/proj'], ['5', '/bridge/mnt/scratch']]);
+  assert.deepEqual(pairs(before, '--ro-bind-fd'), [['4', '/bridge/mnt/docs']]);
+  assert.equal(pairs(before, '--bind').length, 0, 'no path-based binds of folders');
   assert.ok(pairs(before, '--symlink').some(([t, d]) => t === '/bridge/mnt' && d === '/sessions/rcw-abc/mnt'));
   assert.equal(before[before.indexOf('--chdir') + 1], '/sessions/rcw-abc');
+});
+
+test('plan: a mount without an open fd is a bug, not a path bind', () => {
+  assert.throws(() => plan({ mounts: [{ name: 'proj', hostPath: HOME + '/proj', mode: 'rw' }] }), /no open descriptor/);
+});
+
+test('plan: every tmpfs is capped (--size right before --tmpfs); /dev and the root end up read-only', () => {
+  const { args } = plan();
+  const before = setup(args);
+  const want = { '/dev/shm': bs.SHM_SIZE, '/tmp': bs.TMP_SIZE, '/var/tmp': bs.VAR_TMP_SIZE, '/sessions': bs.HOME_SIZE };
+  const tmpfs = [];
+  for (let i = 0; i < before.length; i += 1) {
+    if (before[i] !== '--tmpfs') continue;
+    tmpfs.push(before[i + 1]);
+    assert.equal(before[i - 2], '--size', 'size for ' + before[i + 1]);
+    assert.equal(Number(before[i - 1]), want[before[i + 1]], 'cap for ' + before[i + 1]);
+  }
+  assert.deepEqual(tmpfs.sort(), Object.keys(want).sort());
+  assert.equal(bs.TMP_SIZE, 512 * 1024 * 1024);
+  assert.equal(bs.VAR_TMP_SIZE, 64 * 1024 * 1024);
+  assert.equal(bs.HOME_SIZE, 512 * 1024 * 1024);
+  const ro = pairs(before, '--remount-ro').map(([p]) => p);
+  assert.deepEqual(ro, ['/dev', '/']);
+  assert.ok(before.indexOf('/dev/shm') < before.lastIndexOf('/dev'), '/dev/shm mounted before /dev goes read-only');
+  const lastRemount = before.lastIndexOf('--remount-ro');
+  assert.equal(before[lastRemount + 1], '/');
+  assert.deepEqual(before.slice(lastRemount + 2, lastRemount + 4), ['--chdir', '/sessions/rcw-abc'], 'root goes read-only after every mount');
 });
 
 test('plan: an rw folder runs bash under the Landlock helper; rw is no-delete, rwd and scratch are full', () => {
@@ -240,34 +340,110 @@ test('plan: an rw folder runs bash under the Landlock helper; rw is no-delete, r
   const spec = JSON.parse(args[sep + 6]);
   assert.deepEqual(spec.noDelete, ['/bridge/mnt/proj']);
   assert.ok(spec.full.includes('/bridge/mnt/scratch'));
-  assert.ok(spec.full.includes('/sessions/rcw-abc'));
+  for (const p of ['/sessions/rcw-abc', '/tmp', '/var/tmp', '/dev/shm']) assert.ok(spec.full.includes(p), p);
   assert.ok(!spec.full.includes('/bridge/mnt/proj'));
   assert.ok(!spec.full.some((p) => p === '/bridge/mnt' || p === '/bridge'), 'no grant above the folders');
+  assert.equal(spec.scopeAbstractUnix, false);
   assert.deepEqual(args.slice(-3), ['/usr/bin/bash', '-c', 'echo hi']);
 });
 
-test('plan: with no rw folder, bash runs directly (ro is enforced by the bind, rwd needs no guard)', () => {
-  const { args, summary } = plan({ mounts: [{ name: 'docs', hostPath: HOME + '/docs', mode: 'ro' }], python: null });
+test('plan: with no rw folder and no network, bash runs directly (ro is enforced by the bind, rwd needs no guard)', () => {
+  const { args, summary } = plan({ mounts: [{ name: 'docs', hostPath: HOME + '/docs', mode: 'ro', fd: 11 }], python: null });
   assert.equal(summary.landlock, false);
   const sep = args.indexOf('--');
   assert.deepEqual(args.slice(sep + 1), ['/usr/bin/bash', '-c', 'echo hi']);
 });
 
-test('plan: network opt-in shares the network and binds the resolver; read-only files land under the sandbox HOME', () => {
-  const { args, summary } = plan({ options: { network: true, readOnlyFiles: [{ hostPath: HOME + '/.clasprc-medical.json', homeRelative: '.clasprc-medical.json' }] } });
+test('plan: network opt-in shares the network and binds the resolver; read-only files bound by fd under the sandbox HOME', () => {
+  const { args, summary, passFds } = plan({ options: { network: true, readOnlyFiles: [{ hostPath: HOME + '/.clasprc.json', homeRelative: '.clasprc.json', fd: 20 }] } });
   assert.equal(summary.network, true);
   assert.ok(!args.includes('--unshare-net'));
   assert.ok(pairs(args, '--ro-bind').some(([s, d]) => s === '/run/systemd/resolve' && d === '/run/systemd/resolve'));
-  assert.ok(pairs(args, '--ro-bind').some(([s, d]) => s === HOME + '/.clasprc-medical.json' && d === '/sessions/rcw-abc/.clasprc-medical.json'));
+  assert.ok(pairs(args, '--ro-bind-fd').some(([s, d]) => s === '6' && d === '/sessions/rcw-abc/.clasprc.json'));
+  assert.deepEqual(passFds, [10, 11, 12, 20]);
 });
 
-test('planBridgeSpawn: refuses rather than falling back', () => {
-  assert.throws(() => bs.planBridgeSpawn({ processName: 'rcw-abc', script: 'x', additionalMounts: {}, bwrapAvailable: () => false, homedir: HOME, fsops: fakeFs({ dirs: [HOME] }) }), /bubblewrap/);
+test('plan: with the network on and scoping offered, the helper scopes abstract Unix sockets even with no rw folder', () => {
+  const docsOnly = [{ name: 'docs', hostPath: HOME + '/docs', mode: 'ro', fd: 11 }];
+  const scoped = plan({ mounts: docsOnly, options: { network: true, readOnlyFiles: [] }, scopeAbstractUnix: true });
+  const sep = scoped.args.indexOf('--');
+  assert.equal(scoped.args[sep + 1], '/usr/bin/python3');
+  const spec = JSON.parse(scoped.args[sep + 6]);
+  assert.equal(spec.scopeAbstractUnix, true);
+  assert.deepEqual(spec.noDelete, []);
+  assert.equal(scoped.summary.scopedAbstractUnix, true);
+  assert.equal(scoped.summary.landlock, false, 'no delete guard is claimed');
+  // The network off: nothing to scope (own network namespace).
+  const off = plan({ mounts: docsOnly, scopeAbstractUnix: true });
+  assert.equal(off.summary.scopedAbstractUnix, false);
+  assert.equal(off.args[off.args.indexOf('--') + 1], '/usr/bin/bash');
+});
+
+test('planBridgeSpawn: the network on scopes sockets with Landlock ABI >= 6, and logs one line without it', () => {
+  const cfg = HOME + '/.config/claude-cowork/bridge.json';
+  const mk = () => fakeFs({ dirs: [HOME, HOME + '/docs'], files: { [cfg]: '{"network": true}', '/usr/bin/python3': '' } });
+  const base = { processName: 'rcw-abc', script: 'x', homedir: HOME, env: {}, sandboxProbe: ok, additionalMounts: { docs: { path: 'var/home/u/docs', mode: 'ro' } } };
+  const six = bs.planBridgeSpawn({ ...base, fsops: mk(), landlockAbi: 6 });
+  assert.equal(six.summary.scopedAbstractUnix, true);
+  six.release();
+  const lines = [];
+  const five = bs.planBridgeSpawn({ ...base, fsops: mk(), landlockAbi: 5, log: (m) => lines.push(m) });
+  assert.equal(five.summary.scopedAbstractUnix, false);
+  assert.equal(five.args[five.args.indexOf('--') + 1], '/usr/bin/bash', 'today\'s behaviour without ABI 6');
+  const socketLines = lines.filter((l) => /abstract Unix sockets are not scoped/.test(l));
+  assert.equal(socketLines.length, 1, lines.join('\n'));
+  five.release();
+});
+
+test('planBridgeSpawn: refuses rather than falling back, and closes what it opened', () => {
+  assert.throws(() => bs.planBridgeSpawn({ processName: 'rcw-abc', script: 'x', additionalMounts: {}, sandboxProbe: () => ({ ok: false }), homedir: HOME, fsops: fakeFs({ dirs: [HOME] }) }), /bubblewrap/);
+  assert.throws(() => bs.planBridgeSpawn({ processName: 'rcw-abc', script: 'x', additionalMounts: {}, sandboxProbe: () => ({ ok: false, reason: 'bwrap: Unknown option --bind-fd' }), homedir: HOME, fsops: fakeFs({ dirs: [HOME] }) }), /Unknown option --bind-fd/);
+  const fsops = fakeFs({ dirs: [HOME, HOME + '/proj'] });
   assert.throws(() => bs.planBridgeSpawn({
     processName: 'rcw-abc', script: 'x', homedir: HOME,
     additionalMounts: { proj: { path: 'var/home/u/proj', mode: 'rw' } },
-    bwrapAvailable: () => true, fsops: fakeFs({ dirs: [HOME, HOME + '/proj'] }),
+    sandboxProbe: ok, fsops,
   }), /python3/);
+  assert.deepEqual(fsops.openFds(), [], 'fds closed on refusal');
+});
+
+test('planBridgeSpawn: release() closes every fd the plan holds', () => {
+  const cfg = HOME + '/.config/claude-cowork/bridge.json';
+  const fsops = fakeFs({
+    dirs: [HOME, HOME + '/proj', HOME + '/docs'],
+    files: { [cfg]: '{"readOnlyFiles": ["~/.tok"]}', [HOME + '/.tok']: 't', '/usr/bin/python3': '' },
+  });
+  const p = bs.planBridgeSpawn({
+    processName: 'rcw-abc', script: 'x', homedir: HOME, env: {}, sandboxProbe: ok, fsops,
+    additionalMounts: { proj: { path: 'var/home/u/proj', mode: 'rw' }, docs: { path: 'var/home/u/docs', mode: 'ro' } },
+  });
+  assert.equal(p.passFds.length, 3);
+  assert.deepEqual(fsops.openFds().sort(), [...p.passFds].sort());
+  p.release();
+  p.release();
+  assert.deepEqual(fsops.openFds(), []);
+});
+
+test('probeBridgeSandbox: reports a missing or too old bwrap with its own message; caches only success', () => {
+  const fsops = fakeFs({ dirs: ['/'] });
+  const missing = bs.probeBridgeSandbox({ fsops, refresh: true, spawnSync: () => ({ error: Object.assign(new Error('spawn bwrap ENOENT'), { code: 'ENOENT' }) }) });
+  assert.deepEqual(missing, { ok: false, reason: 'bubblewrap (bwrap) is not installed' });
+  let calls = 0;
+  const old = () => { calls += 1; return { status: 1, stderr: 'bwrap: Unknown option --bind-fd\n' }; };
+  const r1 = bs.probeBridgeSandbox({ fsops, spawnSync: old });
+  assert.equal(r1.ok, false);
+  assert.match(r1.reason, /0\.10\.0 or newer.*Unknown option --bind-fd/);
+  bs.probeBridgeSandbox({ fsops, spawnSync: old });
+  assert.equal(calls, 2, 'a failure is not cached');
+  let seen;
+  const good = (cmd, args, opts) => { calls += 1; seen = { cmd, args, opts }; return { status: 0, stderr: '' }; };
+  assert.deepEqual(bs.probeBridgeSandbox({ fsops, spawnSync: good }), { ok: true });
+  for (const f of ['--unshare-user', '--disable-userns', '--size', '--ro-bind-fd', '--remount-ro']) assert.ok(seen.args.includes(f), f);
+  assert.equal(seen.opts.stdio.length, 4, 'the probe passes one fd, like a real call');
+  bs.probeBridgeSandbox({ fsops, spawnSync: good });
+  assert.equal(calls, 3, 'success is cached');
+  assert.deepEqual(fsops.openFds(), []);
+  bs.probeBridgeSandbox({ refresh: true, fsops, spawnSync: old }); // leave no cached success behind
 });
 
 test('LANDLOCK_HELPER compiles', () => {
@@ -279,24 +455,49 @@ test('LANDLOCK_HELPER compiles', () => {
 // ---------------------------------------------------------------------------
 // End to end: real bwrap + Landlock
 // ---------------------------------------------------------------------------
+function landlockAbiHere() {
+  if (!fs.existsSync('/usr/bin/python3')) return 0;
+  return bs.probeLandlockAbi('/usr/bin/python3');
+}
+
 function canRunSandbox() {
-  let probePlan;
-  try {
-    probePlan = bs.planBridgeSpawn({ processName: 'rcw-probe', script: 'true', additionalMounts: {}, homedir: os.tmpdir(), env: {}, bwrapAvailable: () => true });
-  } catch (e) { return 'cannot plan: ' + e.message; }
-  const probe = spawnSync(probePlan.command, probePlan.args, { stdio: 'ignore', env: { PATH: '/usr/bin:/bin' } });
-  if (probe.status !== 0) return 'bwrap cannot create namespaces here';
+  const probe = bs.probeBridgeSandbox({ refresh: true });
+  if (!probe.ok) return probe.reason;
   if (!fs.existsSync('/usr/bin/python3')) return 'no /usr/bin/python3';
-  const ll = spawnSync('/usr/bin/python3', ['-I', '-S', '-c', 'import ctypes;l=ctypes.CDLL(None,use_errno=True);l.syscall.restype=ctypes.c_long;print(l.syscall(444,None,ctypes.c_size_t(0),ctypes.c_uint32(1)))'], { encoding: 'utf8' });
-  if (!(Number(ll.stdout) >= 1)) return 'kernel has no Landlock';
+  if (!(landlockAbiHere() >= 1)) return 'kernel has no Landlock';
   return null;
 }
 const SKIP = canRunSandbox();
 
+function makeHome(root) {
+  const home = path.join(root, 'home', 'u');
+  fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.ssh', 'id'), 'secret\n');
+  return home;
+}
+
+function runPlan(p, input) {
+  try {
+    return spawnSync(p.command, p.args, {
+      encoding: 'utf8', cwd: '/', env: { PATH: '/usr/bin:/bin' }, input,
+      stdio: ['pipe', 'pipe', 'pipe', ...p.passFds], maxBuffer: 16 * 1024 * 1024,
+    });
+  } finally {
+    p.release();
+  }
+}
+
+function planIn(home, additionalMounts, script, extra = {}) {
+  return bs.planBridgeSpawn({
+    processName: 'rcw-e2e', script, additionalMounts, homedir: home,
+    env: { XDG_CONFIG_HOME: path.join(home, '.config') }, sandboxProbe: ok, ...extra,
+  });
+}
+
 function runInSandbox(t, mountsSpec, script, extra = {}) {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-sbx-'));
   t.after(() => fs.rmSync(root, { recursive: true, force: true }));
-  const home = path.join(root, 'home', 'u');
+  const home = makeHome(root);
   const additionalMounts = {};
   for (const [name, mode] of Object.entries(mountsSpec)) {
     const dir = path.join(home, name);
@@ -304,14 +505,13 @@ function runInSandbox(t, mountsSpec, script, extra = {}) {
     fs.writeFileSync(path.join(dir, 'keep.txt'), 'keep\n');
     additionalMounts[name] = { path: dir.slice(1), mode };
   }
-  fs.mkdirSync(path.join(home, '.ssh'), { recursive: true });
-  fs.writeFileSync(path.join(home, '.ssh', 'id'), 'secret\n');
-  const p = bs.planBridgeSpawn({
-    processName: 'rcw-e2e', script, additionalMounts, homedir: home,
-    env: { XDG_CONFIG_HOME: path.join(home, '.config') }, bwrapAvailable: () => true, ...extra,
-  });
-  const r = spawnSync(p.command, p.args, { encoding: 'utf8', cwd: '/', env: { PATH: '/usr/bin:/bin' } });
-  return { ...r, home, plan: p };
+  if (extra.bridgeJson) {
+    fs.mkdirSync(path.join(home, '.config', 'claude-cowork'), { recursive: true });
+    fs.writeFileSync(path.join(home, '.config', 'claude-cowork', 'bridge.json'), JSON.stringify(extra.bridgeJson));
+  }
+  const { bridgeJson, ...planExtra } = extra;
+  const p = planIn(home, additionalMounts, script, planExtra);
+  return { ...runPlan(p), home, plan: p };
 }
 
 test('e2e: folders appear under $HOME/mnt; rw writes but cannot delete or rename; rwd deletes; ro is read-only', { skip: SKIP || false }, (t) => {
@@ -322,9 +522,10 @@ test('e2e: folders appear under $HOME/mnt; rw writes but cannot delete or rename
     'rm "$HOME/mnt/proj/keep.txt" 2>/dev/null || echo RW_RM_BLOCKED',
     'mv "$HOME/mnt/proj/new.txt" "$HOME/mnt/proj/n2.txt" 2>/dev/null || echo RW_MV_BLOCKED',
     'rm "$HOME/mnt/scratch/keep.txt" && echo RWD_RM',
-    'echo x > "$HOME/mnt/docs/x" 2>/dev/null || echo RO_BLOCKED',
+    '( echo x > "$HOME/mnt/docs/x" ) 2>/dev/null || echo RO_BLOCKED',
   ].join('\n'));
   assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, '', 'nothing on stderr (no Python warnings from the helper)');
   for (const marker of ['docs\nproj\nscratch', 'RW_WRITE', 'RW_APPEND', 'RW_RM_BLOCKED', 'RW_MV_BLOCKED', 'RWD_RM', 'RO_BLOCKED']) {
     assert.ok(r.stdout.includes(marker), marker + ' in:\n' + r.stdout);
   }
@@ -333,8 +534,8 @@ test('e2e: folders appear under $HOME/mnt; rw writes but cannot delete or rename
   assert.equal(fs.existsSync(path.join(r.home, 'scratch', 'keep.txt')), false);
 });
 
-test('e2e: nothing outside the folders is reachable; scratch works; network is off', { skip: SKIP || false }, (t) => {
-  const r = runInSandbox(t, { proj: 'rw' }, [
+test('e2e: nothing outside the folders is reachable; scratch works; network is off; no host fd leaks in', { skip: SKIP || false }, (t) => {
+  const r = runInSandbox(t, { proj: 'rw', docs: 'ro' }, [
     'test -e /home || test -e /var/home || echo NO_HOST_HOME',
     'test -e "$HOME/.ssh" || echo NO_SSH',
     'env | grep -q DBUS || echo NO_DBUS',
@@ -342,15 +543,39 @@ test('e2e: nothing outside the folders is reachable; scratch works; network is o
     'echo t > /tmp/t && rm /tmp/t && echo TMP_SCRATCH',
     'echo z > /dev/null && echo DEV_NULL',
     '(exec 3<>/dev/tcp/127.0.0.1/9) 2>&1 | grep -q unreachable && echo NO_NET || ip -o link 2>/dev/null | grep -vc " lo:" | grep -qx 0 && echo NO_NET',
+    'echo "FDS $(ls /proc/self/fd | tr "\\n" " ")"',
+    // pro[j] so the pattern doesn't match this script, which is in the cmdline too.
+    'tr "\\0" " " </proc/1/cmdline | grep -q "home/u/pro[j]" && echo HOST_PATH_IN_CMDLINE || echo NO_HOST_PATH_IN_CMDLINE',
     'pwd',
   ].join('\n'));
   assert.equal(r.status, 0, r.stderr);
-  for (const marker of ['NO_HOST_HOME', 'NO_SSH', 'NO_DBUS', 'HOME_SCRATCH', 'TMP_SCRATCH', 'DEV_NULL', '/sessions/rcw-e2e']) {
+  for (const marker of ['NO_HOST_HOME', 'NO_SSH', 'NO_DBUS', 'HOME_SCRATCH', 'TMP_SCRATCH', 'DEV_NULL', 'NO_HOST_PATH_IN_CMDLINE', '/sessions/rcw-e2e']) {
     assert.ok(r.stdout.includes(marker), marker + ' in:\n' + r.stdout);
   }
+  const fds = r.stdout.match(/^FDS (.*)$/m)[1].trim().split(/\s+/).map(Number);
+  assert.ok(fds.every((n) => n <= 3), 'only stdio and ls\'s own directory fd: ' + fds.join(' '));
   const netIn = spawnSync('bash', ['-c', 'readlink /proc/self/ns/net'], { encoding: 'utf8' }).stdout.trim();
   const r2 = runInSandbox(t, { proj: 'rw' }, 'readlink /proc/self/ns/net');
   assert.notEqual(r2.stdout.trim(), netIn, 'own network namespace when network is off');
+});
+
+test('e2e: in-memory filesystems are capped; / and /dev are read-only', { skip: SKIP || false }, (t) => {
+  const r = runInSandbox(t, { docs: 'ro' }, [
+    'for m in /tmp /var/tmp /dev/shm /sessions; do echo "SIZE $m $(df -B1 --output=size "$m" | tail -1 | tr -d " ")"; done',
+    'echo "TMP_FILL $(head -c $((600*1024*1024)) /dev/zero 2>&1 >/tmp/big)"; rm -f /tmp/big',
+    'touch /rootfile 2>/dev/null || echo ROOT_RO',
+    'mkdir /var/x 2>/dev/null || echo VAR_RO',
+    'touch /dev/devfile 2>/dev/null || echo DEV_RO',
+    'echo s > /dev/shm/s && echo SHM_RW',
+    'echo z > /dev/null && echo DEV_NULL',
+  ].join('\n'));
+  assert.equal(r.status, 0, r.stderr);
+  const want = { '/tmp': bs.TMP_SIZE, '/var/tmp': bs.VAR_TMP_SIZE, '/dev/shm': bs.SHM_SIZE, '/sessions': bs.HOME_SIZE };
+  for (const [m, size] of Object.entries(want)) {
+    assert.ok(r.stdout.includes('SIZE ' + m + ' ' + size), m + ' capped at ' + size + ' in:\n' + r.stdout);
+  }
+  assert.match(r.stdout, /TMP_FILL .*No space left on device/);
+  for (const marker of ['ROOT_RO', 'VAR_RO', 'DEV_RO', 'SHM_RW', 'DEV_NULL']) assert.ok(r.stdout.includes(marker), marker + ' in:\n' + r.stdout);
 });
 
 test('e2e: git in an rw folder can commit only with delete permission (rwd), as on the VM', { skip: SKIP || (spawnSync('git', ['--version']).status !== 0 ? 'no git' : false) }, (t) => {
@@ -359,6 +584,135 @@ test('e2e: git in an rw folder can commit only with delete permission (rwd), as 
   assert.ok(!rw.stdout.includes('COMMITTED'), 'git needs to delete its lock files');
   const rwd = runInSandbox(t, { repo: 'rwd' }, script);
   assert.ok(rwd.stdout.includes('COMMITTED'), rwd.stderr);
+});
+
+// Nested-folder escape: delete permission on A plus A/sub connected. The chat
+// swaps sub for a link; the next call must not mount the link's target.
+test('e2e: swapping a connected subfolder for a symlink gets it refused on the next call', { skip: SKIP || false }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-swap-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = makeHome(root);
+  const A = path.join(home, 'A');
+  fs.mkdirSync(path.join(A, 'sub'), { recursive: true });
+  fs.writeFileSync(path.join(A, 'sub', 'keep.txt'), 'keep\n');
+  const secret = path.join(home, 'secret');
+  fs.mkdirSync(secret);
+  fs.writeFileSync(path.join(secret, 'token'), 'TOP-SECRET\n');
+  const mounts = { A: { path: A.slice(1), mode: 'rwd' }, sub: { path: path.join(A, 'sub').slice(1), mode: 'rw' } };
+
+  const first = planIn(home, mounts, [
+    'ls "$HOME/mnt"',
+    'mv "$HOME/mnt/A/sub" "$HOME/mnt/A/sub.real" && ln -s ' + JSON.stringify(secret) + ' "$HOME/mnt/A/sub" && echo SWAPPED',
+  ].join('\n'));
+  assert.deepEqual(first.failedMounts, []);
+  const r1 = runPlan(first);
+  assert.ok(r1.stdout.includes('SWAPPED'), r1.stdout + r1.stderr);
+  assert.ok(fs.lstatSync(path.join(A, 'sub')).isSymbolicLink(), 'the swap happened on the host');
+
+  const second = planIn(home, mounts, 'ls "$HOME/mnt"; cat "$HOME/mnt/sub/token" 2>/dev/null || echo NO_TOKEN');
+  assert.deepEqual(second.failedMounts, ['sub']);
+  const r2 = runPlan(second);
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.ok(r2.stdout.includes('NO_TOKEN'), r2.stdout);
+  assert.ok(!r2.stdout.includes('TOP-SECRET'));
+});
+
+test('e2e: a swap between the check and the mount is refused by bwrap, nothing runs', { skip: SKIP || false }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-race-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = makeHome(root);
+  const sub = path.join(home, 'A', 'sub');
+  fs.mkdirSync(sub, { recursive: true });
+  fs.writeFileSync(path.join(sub, 'ORIGINAL'), '');
+  const secret = path.join(home, 'secret');
+  fs.mkdirSync(secret);
+  fs.writeFileSync(path.join(secret, 'token'), 'TOP-SECRET\n');
+  const p = planIn(home, { sub: { path: sub.slice(1), mode: 'ro' } }, 'echo RAN; ls "$HOME/mnt/sub"; cat "$HOME/mnt/sub/token" 2>/dev/null || true');
+  assert.deepEqual(p.failedMounts, []);
+  // A concurrent call swaps the folder after it was checked.
+  fs.renameSync(sub, sub + '.real');
+  fs.symlinkSync(secret, sub);
+  const r = runPlan(p);
+  assert.ok(!r.stdout.includes('TOP-SECRET'), 'the link target was not mounted');
+  if (r.status === 0) {
+    // bwrap bound the descriptor's own directory: the checked one, now renamed.
+    assert.equal(r.stdout, 'RAN\nORIGINAL\n');
+  } else {
+    assert.ok(!r.stdout.includes('RAN'), 'nothing ran');
+    assert.match(r.stderr, /Race condition|bwrap/);
+  }
+});
+
+test('e2e: the passwd home spelling is accepted when the real home differs; links below it are refused', { skip: SKIP || false }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-prefix-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const realHome = path.join(root, 'var', 'home', 'u');
+  fs.mkdirSync(path.join(realHome, 'proj'), { recursive: true });
+  fs.mkdirSync(path.join(realHome, 'other', 'deep'), { recursive: true });
+  fs.writeFileSync(path.join(realHome, 'proj', 'keep.txt'), 'keep\n');
+  fs.symlinkSync('var/home', path.join(root, 'home'));
+  fs.symlinkSync(path.join(realHome, 'other'), path.join(realHome, 'link'));
+  const passwdHome = path.join(root, 'home', 'u');
+  const p = bs.planBridgeSpawn({
+    processName: 'rcw-e2e', script: 'cat "$HOME/mnt/proj/keep.txt"; ls "$HOME/mnt"', homedir: passwdHome, env: {}, sandboxProbe: ok,
+    additionalMounts: {
+      proj: { path: path.join(passwdHome, 'proj').slice(1), mode: 'ro' }, //     /home/u spelling
+      real: { path: path.join(realHome, 'proj').slice(1), mode: 'ro' }, //       /var/home/u spelling
+      link: { path: path.join(realHome, 'link').slice(1), mode: 'ro' }, //       a link
+      deep: { path: path.join(passwdHome, 'link', 'deep').slice(1), mode: 'ro' }, // a link in the middle
+    },
+  });
+  assert.deepEqual(p.failedMounts.sort(), ['deep', 'link']);
+  const r = runPlan(p);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'keep\nproj\nreal\n');
+});
+
+test('e2e: with the network on, abstract Unix sockets outside the sandbox are out of reach (Landlock ABI 6+)', { skip: SKIP || (landlockAbiHere() < 6 ? 'kernel lacks Landlock ABI 6' : false) }, async (t) => {
+  const name = 'bridge-sbx-test-' + process.pid;
+  const server = net.createServer((c) => c.end());
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen('\0' + name, resolve); });
+  t.after(() => server.close());
+  const script = [
+    "/usr/bin/python3 -I -S - <<'EOF'",
+    'import socket',
+    's = socket.socket(socket.AF_UNIX)',
+    'try:',
+    '    s.connect("\\0' + name + '"); print("CONNECTED")',
+    'except OSError as e:',
+    '    print("REFUSED", e.errno)',
+    'EOF',
+  ].join('\n');
+  const scoped = runInSandbox(t, { docs: 'ro' }, script, { bridgeJson: { network: true } });
+  assert.equal(scoped.plan.summary.scopedAbstractUnix, true);
+  assert.equal(scoped.status, 0, scoped.stderr);
+  assert.match(scoped.stdout, /REFUSED 1\b/, 'EPERM from the Landlock scope');
+  // Without ABI 6 the behaviour is today's: the socket is reachable.
+  const unscoped = runInSandbox(t, { docs: 'ro' }, script, { bridgeJson: { network: true }, landlockAbi: 5 });
+  assert.equal(unscoped.plan.summary.scopedAbstractUnix, false);
+  assert.match(unscoped.stdout, /CONNECTED/);
+  // With an rw folder too, deletes stay blocked alongside the scope.
+  const both = runInSandbox(t, { proj: 'rw' }, script + '\nrm "$HOME/mnt/proj/keep.txt" 2>/dev/null || echo RM_BLOCKED', { bridgeJson: { network: true } });
+  assert.match(both.stdout, /REFUSED 1\b/);
+  assert.match(both.stdout, /RM_BLOCKED/);
+});
+
+test('e2e: a read-only file opt-in is bound by fd; one swapped for a link is skipped', { skip: SKIP || false }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-rof-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = makeHome(root);
+  fs.writeFileSync(path.join(home, '.tok'), 'TOKEN\n');
+  fs.mkdirSync(path.join(home, 'proj'));
+  fs.symlinkSync(path.join(home, '.ssh', 'id'), path.join(home, 'proj', 'cfg'));
+  fs.mkdirSync(path.join(home, '.config', 'claude-cowork'), { recursive: true });
+  fs.writeFileSync(path.join(home, '.config', 'claude-cowork', 'bridge.json'), JSON.stringify({ readOnlyFiles: ['~/.tok', '~/proj/cfg'] }));
+  const lines = [];
+  const p = planIn(home, {}, 'cat "$HOME/.tok"; echo x > "$HOME/.tok" 2>/dev/null || echo RO; test -e "$HOME/proj/cfg" || echo NO_CFG', { log: (m) => lines.push(m) });
+  assert.deepEqual(p.summary.readOnlyFiles, ['~/.tok']);
+  assert.ok(lines.some((l) => /proj\/cfg is a symbolic link; skipped/.test(l)), lines.join('\n'));
+  const r = runPlan(p);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, 'TOKEN\nRO\nNO_CFG\n');
 });
 
 // ---------------------------------------------------------------------------
@@ -378,8 +732,14 @@ function runStub(t, makeBody) {
   const script = `
     const addon = require(${JSON.stringify(path.join(stubDir, 'index.js'))});
     let out = '', err = '';
+    const heldFolderFds = () => require('fs').readdirSync('/proc/self/fd').filter((fd) => {
+      try { return require('fs').readlinkSync('/proc/self/fd/' + fd).startsWith(${JSON.stringify(proj)}); } catch (_) { return false; }
+    }).length;
     addon.vm.setEventCallbacks((id, d) => { out += d; }, (id, d) => { err += d; },
-      (id, code) => { process.stdout.write('\\nRESULT ' + JSON.stringify({ code, out, err })); process.exit(0); },
+      (id, code) => {
+        process.stdout.write('\\nRESULT ' + JSON.stringify({ code, out, err, heldFolderFds: heldFolderFds() }));
+        process.exit(0);
+      },
       (id, msg) => { err += 'ONERROR ' + msg; });
     ${makeBody(proj)}
   `;
@@ -404,6 +764,7 @@ test('stub: device_bash runs in the bridge sandbox, sees its folder at $HOME/mnt
   for (const m of ['/sessions/rcw-stubtest', 'proj', 'WROTE', 'RM_BLOCKED', 'NO_HOME']) assert.ok(r.out.includes(m), m + ' in ' + r.out);
   assert.equal(fs.readFileSync(path.join(r.proj, 'hi.txt'), 'utf8'), 'hi\n');
   assert.equal(fs.existsSync(path.join(r.proj, 'keep.txt')), true);
+  assert.equal(r.heldFolderFds, 0, 'the app process released the folder fd after the spawn');
 });
 
 test('stub: a malformed rcw- spawn is refused with exit 126 and runs nothing', (t) => {
