@@ -118,6 +118,14 @@ const BRIDGE_MOUNT_ROOT = '/bridge/mnt';
 const BRIDGE_PATH = '/usr/local/bin:/usr/bin:/bin';
 const PYTHON_CANDIDATES = ['/usr/bin/python3', '/usr/libexec/platform-python'];
 const BASH_PATH = '/usr/bin/bash';
+// $1: highest descriptor to keep; the rest is the command to exec. A number
+// listed under /proc/self/fd is closed unless it is <= $1 (the glob's own
+// directory fd is gone by the time its name is tried; that close fails
+// quietly). Exit 127 when bwrap is not on PATH, as a failed exec would.
+const CLOSE_INHERITED_FDS_THEN_EXEC = 'keep=$1; shift; '
+  + 'for f in /proc/self/fd/*; do n=${f##*/}; case $n in (*[!0-9]*|"") continue;; esac; '
+  + 'if [ "$n" -gt "$keep" ]; then eval "exec $n>&-" 2>/dev/null; fi; done; '
+  + 'exec "$@"';
 
 // Size caps (bytes) for the sandbox's in-memory filesystems.
 const MIB = 1024 * 1024;
@@ -817,9 +825,15 @@ function buildBridgeSandbox({
   } else {
     args.push('--', BASH_PATH, '-c', script);
   }
+  // bwrap is started through bash, which first closes every descriptor above
+  // the ones handed over on purpose (stdio and passFds, 0..2+n). bwrap keeps
+  // whatever it inherits open across its own exec, so without this any fd the
+  // app inherited without O_CLOEXEC -- from the desktop session, a terminal,
+  // a service manager -- reached the sandbox, where /proc/self/fd/<n> leads
+  // back to the host file or directory it holds.
   return {
-    command: 'bwrap',
-    args,
+    command: BASH_PATH,
+    args: ['-c', CLOSE_INHERITED_FDS_THEN_EXEC, 'bridge-sandbox', String(2 + passFds.length), 'bwrap', ...args],
     passFds,
     summary: {
       home,
@@ -865,7 +879,7 @@ function probeBridgeSandbox({ spawnSync = require('child_process').spawnSync, fs
       stdio: ['ignore', 'ignore', 'pipe', ...plan.passFds],
       encoding: 'utf8', timeout: 15000, cwd: '/', env: { PATH: '/usr/bin:/bin' },
     });
-    if (r.error && r.error.code === 'ENOENT') {
+    if ((r.error && r.error.code === 'ENOENT') || r.status === 127) {
       result = { ok: false, reason: 'bubblewrap (bwrap) is not installed' };
     } else if (r.error || r.status !== 0) {
       const why = firstLine(r.stderr) || (r.error ? r.error.message : 'exit ' + r.status);

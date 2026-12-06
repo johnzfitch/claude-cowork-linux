@@ -490,7 +490,8 @@ function setup(args) {
 
 test('plan: empty root, no host home, cleared env, private namespaces, no network by default', () => {
   const { command, args } = plan();
-  assert.equal(command, 'bwrap');
+  assert.equal(command, '/usr/bin/bash', 'bwrap is started through the fd-closing launcher');
+  assert.equal(args[4], 'bwrap');
   for (const f of ['--unshare-user', '--disable-userns', '--unshare-pid', '--unshare-ipc', '--unshare-net', '--new-session', '--die-with-parent', '--clearenv']) {
     assert.ok(args.includes(f), f);
   }
@@ -784,6 +785,39 @@ test('e2e: nothing outside the folders is reachable; scratch works; network is o
   const netIn = spawnSync('bash', ['-c', 'readlink /proc/self/ns/net'], { encoding: 'utf8' }).stdout.trim();
   const r2 = runInSandbox(t, { proj: 'rw' }, 'readlink /proc/self/ns/net');
   assert.notEqual(r2.stdout.trim(), netIn, 'own network namespace when network is off');
+});
+
+test('e2e: a descriptor the app inherited without O_CLOEXEC does not reach the sandbox', { skip: SKIP || false }, (t) => {
+  // The app is started by a desktop session, terminal or service manager that
+  // may leave descriptors open; bwrap passes on whatever it inherits. Stand in
+  // for that with fds 150 (the host home directory) and 151 (a host file)
+  // opened by a parent shell that then execs the plan.
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-sbx-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = makeHome(root);
+  const dir = path.join(home, 'proj');
+  fs.mkdirSync(dir, { recursive: true });
+  const p = planIn(home, { proj: { path: dir.slice(1), mode: 'rw' } }, [
+    'echo "FDS $(ls /proc/self/fd | tr "\\n" " ")"',
+    'cat /proc/self/fd/151 2>/dev/null && echo HOST_FILE_READ',
+    'ls /proc/self/fd/150/ 2>/dev/null | grep -q "^proj$" && echo HOST_DIR_LISTED',
+    'true',
+  ].join('\n'));
+  let r;
+  try {
+    r = spawnSync('/usr/bin/bash', ['-c', 'exec 150<"$1" 151<"$2"; shift 2; exec "$@"', 'parent',
+      home, path.join(home, '.ssh', 'id'), p.command, ...p.args], {
+      encoding: 'utf8', cwd: '/', env: { PATH: '/usr/bin:/bin' },
+      stdio: ['pipe', 'pipe', 'pipe', ...p.passFds],
+    });
+  } finally {
+    p.release();
+  }
+  assert.equal(r.status, 0, r.stderr);
+  const fds = r.stdout.match(/^FDS (.*)$/m)[1].trim().split(/\s+/).map(Number);
+  assert.ok(fds.every((n) => n <= 3), 'inherited fds were closed before bwrap: ' + fds.join(' '));
+  assert.ok(!r.stdout.includes('HOST_FILE_READ'), 'host file not readable through an inherited fd');
+  assert.ok(!r.stdout.includes('HOST_DIR_LISTED'), 'host directory not reachable through an inherited fd');
 });
 
 test('e2e: in-memory filesystems are capped; / and /dev are read-only', { skip: SKIP || false }, (t) => {
