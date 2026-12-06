@@ -14,6 +14,8 @@
 # 3. package() installs the icon its desktop entry names (#195).
 # 4. The recipe repoints every entry-point spelling the bundle has used, and
 #    package() copes with a bundle that ships no resources/*.json (#209).
+# 5. build() passes on a WARNING from enable-cowork.py even when it comes from
+#    a file the sweep otherwise skips.
 #
 # Hermetic: the script is extracted from PKGBUILD itself and run with a temp
 # HOME; no makepkg, no network.
@@ -330,6 +332,47 @@ else
     fail "package() built a package with an empty resources/i18n"
 fi
 unset srcdir pkgdir
+
+section "build() passes on warnings from files it skips"
+
+# The enable-cowork.py loop, lifted as written. A file with no platform gate
+# exits non-zero and its output is held back; a WARNING in it must still reach
+# the person building. `python` is the name the recipe calls.
+SWEEP_FN="$TMP/sweep.sh"
+{
+    echo 'sweep_targets() {'
+    awk '
+      /local _t _out _any_patched=""/ { grab = 1 }
+      grab { print }
+      grab && /^    done$/ { exit }
+    ' "$REPO_ROOT/PKGBUILD"
+    echo '}'
+} > "$SWEEP_FN"
+# shellcheck source=/dev/null
+source "$SWEEP_FN"
+python() { python3 "$@"; }
+
+cat > "$TMP/nogate.js" <<'JS'
+"use strict";
+function Lk(e){return Bk(e,process.platform==="darwin"?/^\/(net|home|network|mnt)(\/|$)/:/^\/net(\/|$)/)}
+function Bk(e,t){return t.test(e)}
+JS
+_repo="$REPO_ROOT" INDEX_TARGETS=("$TMP/nogate.js")
+sweep_targets >"$TMP/sweep.out" 2>"$TMP/sweep.err"
+if grep -q 'Skipped nogate.js' "$TMP/sweep.out" \
+    && grep -q '^WARNING: .*not seen before: /mnt$' "$TMP/sweep.err" \
+    && grep -q '^         in .*nogate\.js$' "$TMP/sweep.err"; then
+    pass "a warning from a skipped file reaches stderr, with its detail lines"
+else
+    fail "a warning from a skipped file was swallowed: $(tr '\n' ' ' < "$TMP/sweep.err")"
+fi
+if grep -q 'Platform-gate\|no matching' "$TMP/sweep.err"; then
+    fail "the skipped file's routine output leaked to stderr"
+else
+    pass "the skipped file's routine output stays held back"
+fi
+unset -f python
+unset _repo INDEX_TARGETS
 
 echo ""
 echo -e "${BOLD}${PASS} passed, ${FAIL} failed, ${SKIP} skipped${NC}"

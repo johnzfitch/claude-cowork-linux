@@ -293,13 +293,23 @@ def patch_platform_return_gates(filepath):
 # silent no-op on 5.x. Match any lowercase alternation that names `home`, so a
 # future addition is still caught; the replacement is the build's own non-darwin
 # branch, captured below, so whatever that branch refuses stays refused.
+#
+# Matching by shape means a root a later build adds to the darwin list is
+# dropped along with `home` without anyone having looked at it. By the bundle's
+# own logic a darwin-only root is not one Linux refuses -- a root meant for
+# Linux would be in the non-darwin branch, which is pinned exactly below, so
+# the pass would stop matching and /home would be refused again -- but that is
+# an inference about a future build, not something to act on unseen. So the
+# pass reports every root it drops and warns on one outside the lists already
+# reviewed. Review a new one, then add it here.
+AUTOMOUNT_KNOWN_DARWIN_ROOTS = frozenset({'net', 'home', 'network'})
 AUTOMOUNT_DARWIN_BRANCH = (
-    re.escape('?/^\\/(') + r'(?:[a-z]+\|)*home(?:\|[a-z]+)*' + re.escape(')(\\/|$)/:')
+    re.escape('?/^\\/(') + r'(?P<roots>(?:[a-z]+\|)*home(?:\|[a-z]+)*)' + re.escape(')(\\/|$)/:')
 )
 AUTOMOUNT_LINUX_BRANCH = re.escape('/^\\/net(\\/|$)/')
 AUTOMOUNT_DARWIN_LEAK_RE = re.compile(
     r'process\.platform===' + Q + r'darwin' + Q +
-    AUTOMOUNT_DARWIN_BRANCH + r'(' + AUTOMOUNT_LINUX_BRANCH + r')'
+    AUTOMOUNT_DARWIN_BRANCH + r'(?P<linux>' + AUTOMOUNT_LINUX_BRANCH + r')'
 )
 AUTOMOUNT_DARWIN_LEAK_MARKER = '/*cowork-automount-patched*/'
 
@@ -320,7 +330,13 @@ def patch_automount_darwin_leak(filepath):
     # never come back for it. Nothing guarantees the bundler emits this check
     # once: it is a small helper, and minifiers inline small helpers per call
     # site. Rewriting all of them costs nothing when there is only one.
-    new_content, count = AUTOMOUNT_DARWIN_LEAK_RE.subn(r'\1', content)
+    roots = []
+
+    def _keep_linux_branch(m):
+        roots.extend(r for r in m.group('roots').split('|') if r not in roots)
+        return m.group('linux')
+
+    new_content, count = AUTOMOUNT_DARWIN_LEAK_RE.subn(_keep_linux_branch, content)
     if count == 0:
         print(f"  Automount-root check: no matching site found")
         return True
@@ -331,6 +347,20 @@ def patch_automount_darwin_leak(filepath):
         f.write(new_content)
 
     print(f"  Automount-root check patched: {count} site(s) -- darwin branch no longer treats /home as an automount root")
+    # `net` is the one root the non-darwin branch keeps refusing.
+    dropped = [r for r in roots if r != 'net']
+    print(f"    darwin-only roots no longer refused: {', '.join('/' + r for r in dropped)} (/net stays refused)")
+    unknown = [r for r in dropped if r not in AUTOMOUNT_KNOWN_DARWIN_ROOTS]
+    if unknown:
+        names = ', '.join('/' + r for r in unknown)
+        print(
+            f"WARNING: this build's darwin automount-root list names a root this patch has not seen before: {names}\n"
+            f"         in {filepath}\n"
+            "         It was dropped with the rest of the darwin branch, so paths under it are NOT\n"
+            "         refused as automount roots. Nobody has checked whether Linux should refuse it.\n"
+            "         Please report it: https://github.com/johnzfitch/claude-cowork-linux/issues",
+            file=sys.stderr,
+        )
     return True
 
 
