@@ -327,6 +327,61 @@ test('resolveBridgeMounts: the app\'s own per-chat scratch folder is allowed, no
   assert.deepEqual(failed.sort(), ['deeper', 'root', 'sessions']);
 });
 
+test('mountPolicy: a "refuse" entry wins over the per-chat scratch folder exception', () => {
+  const out = HOME + '/.config/Claude/remote-bash-outputs';
+  const fsops = fakeFs({ dirs: [HOME] });
+  const pol = (refuse) => bs.mountPolicy(out + '/rcw-abc', bs.buildProtection({ realHome: HOME, fsops, refuse }));
+  assert.deepEqual(pol([]), { readOnly: null, hide: [] });
+  assert.equal(pol([HOME + '/.config/Claude']).refused, 'refused in bridge.json');
+  assert.equal(pol([out]).refused, 'refused in bridge.json');
+  assert.equal(pol([out + '/rcw-abc']).refused, 'refused in bridge.json');
+  assert.deepEqual(pol([out + '/rcw-other']), { readOnly: null, hide: [] }, 'another chat\'s folder');
+  assert.deepEqual(pol([out + '/rcw-abc/keep']), { readOnly: null, hide: ['keep'] }, 'an entry inside it is hidden');
+});
+
+test('appCodeLocation: the folder launch.sh rebuilds from, else the one holding app.asar, never the home folder', () => {
+  const at = (moduleDir, fsSpec) => bs.appCodeLocation({ moduleDir, realHome: HOME, fsops: fakeFs(fsSpec) });
+  const inst = HOME + '/apps/claude-desktop';
+  const launcher = { dirs: [inst + '/stubs/cowork'], files: { [inst + '/launch.sh']: '' } };
+  // launch.sh layouts: system electron, then the AppImage's own tree.
+  assert.equal(at(inst + '/.asar-cache/app.asar/cowork', launcher), inst);
+  assert.equal(at(inst + '/squashfs-root/usr/lib/node_modules/electron/dist/resources/app.asar/cowork', launcher), inst);
+  // Unpacked (this test suite): stubs/cowork inside the checkout.
+  assert.equal(at(inst + '/stubs/cowork', launcher), inst);
+  // A package: no launch.sh above it, so the folder that holds app.asar.
+  assert.equal(at('/usr/lib/claude-cowork/app.asar/cowork', {}), '/usr/lib/claude-cowork');
+  // The search stops at the home folder; a launch.sh there or above is not an install.
+  assert.equal(at(HOME + '/app.asar/cowork', { dirs: [HOME + '/stubs/cowork'], files: { [HOME + '/launch.sh']: '' } }), HOME + '/app.asar');
+  assert.equal(at(HOME + '/cowork', {}), null);
+  assert.equal(at('/app.asar/cowork', {}), '/app.asar');
+  // A filesystem that can't answer is not a reason to protect nothing.
+  assert.equal(bs.appCodeLocation({ moduleDir: inst + '/.asar-cache/app.asar/cowork', realHome: HOME, fsops: {} }), inst + '/.asar-cache');
+});
+
+test('planBridgeSpawn: a custom install folder is refused, and hidden inside a folder that holds it', () => {
+  const inst = HOME + '/apps/claude-desktop';
+  const fsops = fakeFs({
+    dirs: [HOME, HOME + '/apps', HOME + '/apps/other', inst, inst + '/stubs', inst + '/stubs/cowork', inst + '/.asar-cache', HOME + '/proj'],
+    files: { [inst + '/launch.sh']: '', '/usr/bin/python3': '' },
+  });
+  const p = bs.planBridgeSpawn({
+    processName: 'rcw-abc', script: 'x', homedir: HOME, env: {}, sandboxProbe: ok, fsops,
+    moduleDir: inst + '/.asar-cache/app.asar/cowork',
+    additionalMounts: {
+      install: { path: inst.slice(1), mode: 'rwd' },
+      stubs: { path: (inst + '/stubs').slice(1), mode: 'rw' },
+      cache: { path: (inst + '/.asar-cache').slice(1), mode: 'ro' },
+      apps: { path: 'var/home/u/apps', mode: 'rwd' },
+      other: { path: 'var/home/u/apps/other', mode: 'rwd' },
+      proj: { path: 'var/home/u/proj', mode: 'rwd' },
+    },
+  });
+  assert.deepEqual(p.failedMounts.sort(), ['cache', 'install', 'stubs']);
+  assert.deepEqual(p.summary.mounts, ['apps:rwd+1hidden', 'other:rwd', 'proj:rwd']);
+  p.release();
+  assert.deepEqual(fsops.openFds(), []);
+});
+
 test('resolveBridgeMounts: traversal, bad names and missing folders fail without widening', () => {
   const fsops = fakeFs({ dirs: [HOME + '/proj'] });
   const { mounts, failed } = bs.resolveBridgeMounts({

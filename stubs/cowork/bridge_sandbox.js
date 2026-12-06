@@ -93,9 +93,10 @@
 // Protected places come in three tiers (lists below). Never mounted: the
 // opt-in file's folder, the app's own state, this install, credential stores
 // and signed-in apps; a folder that is, sits inside, or contains one is
-// refused. Hidden: Claude Desktop's own folders and the user's "refuse"
-// entries; connecting one (or something inside it) is refused, and a folder
-// that contains one gets it hidden. Read-only: places where a written file
+// refused. Hidden: Claude Desktop's own folders, the user's "refuse" entries
+// and the folder this app's code runs from, wherever it was installed;
+// connecting one (or something inside it) is refused, and a folder that
+// contains one gets it hidden. Read-only: places where a written file
 // later runs as the user, and folders on $PATH; a folder that is or contains
 // one (or, for the list, sits inside one) is mounted read-only. So a chat
 // can't edit its own opt-ins or plant code for the next login.
@@ -362,10 +363,36 @@ function pathVariants(p, { realHome, passwdHome = realHome, fsops = realFsOps })
   return real && real !== written ? [written, real] : [written];
 }
 
+// Where the code this app runs lives on disk, so a chat can't be handed a
+// writable view of the sandbox itself. NEVER_RELATIVE names only the default
+// install folder; CLAUDE_INSTALL_DIR and a checkout run with ./launch.sh put
+// it anywhere. Found from this file's own location: the folder that holds
+// app.asar (or, unpacked, the tree this file is in), or the folder above it
+// that launch.sh rebuilds the app from at each start (it holds launch.sh and
+// stubs/cowork). Returns one absolute path, or null when even the narrowest
+// answer would be the home folder or something above it.
+const APP_ROOT_SEARCH_DEPTH = 8; // an AppImage layout puts app.asar 7 folders down
+function appCodeLocation({ moduleDir = __dirname, realHome, fsops = realFsOps }) {
+  const parts = moduleDir.split('/');
+  const i = parts.findIndex((part) => part.endsWith('.asar'));
+  const asarFile = i > 0 ? parts.slice(0, i + 1).join('/') : null;
+  const start = path.dirname(asarFile || moduleDir);
+  const tooBroad = (dir) => dir === '/' || within(realHome, dir);
+  let found = start;
+  for (let dir = start, n = 0; n < APP_ROOT_SEARCH_DEPTH && !tooBroad(dir); dir = path.dirname(dir), n++) {
+    let isRoot = false;
+    try { isRoot = fsops.exists(path.join(dir, 'launch.sh')) && fsops.exists(path.join(dir, 'stubs', 'cowork')); } catch (_) { /* not it */ }
+    if (isRoot) { found = dir; break; }
+  }
+  if (!tooBroad(found)) return found;
+  return asarFile && !tooBroad(asarFile) ? asarFile : null;
+}
+
 // The protected places for one call, as absolute paths: { realHome, never,
 // hide, refuse, readOnly, pathDirs }. `refuse` is the user's list from
-// bridge.json (absolute paths); `optionsDir` is bridge.json's folder.
-function buildProtection({ realHome, passwdHome = realHome, env = {}, fsops = realFsOps, refuse = [], optionsDir = null }) {
+// bridge.json (absolute paths); `optionsDir` is bridge.json's folder;
+// `appDir` is appCodeLocation()'s answer, hidden like a "refuse" entry.
+function buildProtection({ realHome, passwdHome = realHome, env = {}, fsops = realFsOps, refuse = [], optionsDir = null, appDir = null }) {
   const ctx = { realHome, passwdHome, fsops };
   const xdg = [];
   for (const [prefix, key] of [['.config/', 'XDG_CONFIG_HOME'], ['.local/share/', 'XDG_DATA_HOME'], ['.local/state/', 'XDG_STATE_HOME']]) {
@@ -381,7 +408,7 @@ function buildProtection({ realHome, passwdHome = realHome, env = {}, fsops = re
   return {
     realHome,
     never: resolveAll([...NEVER_RELATIVE.flatMap(expand), ...(optionsDir ? [optionsDir] : [])]),
-    hide: resolveAll(HIDE_RELATIVE.flatMap(expand)),
+    hide: resolveAll([...HIDE_RELATIVE.flatMap(expand), ...(appDir ? [appDir] : [])]),
     refuse: resolveAll(refuse),
     readOnly: resolveAll([...READ_ONLY_RELATIVE.flatMap(expand), ...READ_ONLY_ABSOLUTE]),
     pathDirs: resolveAll(pathDirs),
@@ -392,6 +419,7 @@ function buildProtection({ realHome, passwdHome = realHome, env = {}, fsops = re
 // (userData/remote-bash-outputs/<session>, mounted as "outputs"). They live
 // inside the protected app state; exactly one session folder below this root
 // may be mounted, never the root or anything else under ~/.config/Claude.
+// The user's "refuse" list still applies to it.
 const OUTPUTS_ROOT_RELATIVE = '.config/Claude/remote-bash-outputs';
 
 // What may happen to a folder at this real path: { refused: reason }, or
@@ -400,7 +428,10 @@ function mountPolicy(realPath, prot) {
   const { realHome } = prot;
   if (realPath === '/' || realPath === realHome) return { refused: 'too broad' };
   if (realPath.split('/').filter(Boolean).length < 3) return { refused: 'too broad' };
-  if (path.dirname(realPath) === path.join(realHome, OUTPUTS_ROOT_RELATIVE)) return { readOnly: null, hide: [] };
+  if (path.dirname(realPath) === path.join(realHome, OUTPUTS_ROOT_RELATIVE)) {
+    if (prot.refuse.some((p) => within(realPath, p))) return { refused: 'refused in bridge.json' };
+    return { readOnly: null, hide: prot.refuse.filter((p) => within(p, realPath)).map((p) => path.relative(realPath, p)) };
+  }
   for (const p of prot.never) {
     if (within(realPath, p)) return { refused: 'inside a protected location' };
     if (within(p, realPath)) return { refused: 'contains a protected location' };
@@ -924,6 +955,7 @@ function planBridgeSpawn({
   homedir = global.__coworkPasswdHomedir || os.userInfo().homedir,
   env = process.env, fsops = realFsOps,
   sandboxProbe = probeBridgeSandbox, landlockAbi, log = () => {},
+  moduleDir = __dirname,
 }) {
   const probe = sandboxProbe();
   if (!probe || !probe.ok) {
@@ -944,6 +976,7 @@ function planBridgeSpawn({
     for (const f of options.readOnlyFiles) opened.push(f.fd);
     const protection = buildProtection({
       realHome, passwdHome: homedir, env, fsops, refuse: options.refuse, optionsDir: options.optionsDir,
+      appDir: appCodeLocation({ moduleDir, realHome, fsops }),
     });
     const { mounts, failed } = resolveBridgeMounts(additionalMounts, { realHome, passwdHome: homedir, fsops, log, protection });
     for (const m of mounts) opened.push(m.fd);
@@ -996,6 +1029,7 @@ module.exports = {
   TMP_SIZE,
   VAR_TMP_SIZE,
   buildBridgeSandbox,
+  appCodeLocation,
   buildProtection,
   classifyBridgeSpawn,
   expectedRealPath,
