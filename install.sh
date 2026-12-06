@@ -1376,15 +1376,16 @@ bridge_sandbox_problems() {
     if [[ ! -x "$python" ]]; then
         echo "$python is missing (it applies the delete guard for read-write folders)"
     fi
+    local abi=""
+    [[ -x "$python" ]] && abi=$("$python" -I -S -c "$LANDLOCK_ABI_PY" 2>/dev/null)
     if [[ -r "$lsm_file" ]]; then
         grep -qw landlock "$lsm_file" || echo "Landlock is not active (not listed in $lsm_file)"
-    else
-        # No securityfs (some containers and VMs): ask the kernel instead.
-        local abi=""
-        [[ -x "$python" ]] && abi=$("$python" -I -S -c "$LANDLOCK_ABI_PY" 2>/dev/null)
-        if ! [[ "$abi" =~ ^[0-9]+$ && "$abi" -ge 1 ]]; then
-            echo "can't tell whether Landlock is active ($lsm_file is unreadable)"
-        fi
+    elif ! [[ "$abi" =~ ^[0-9]+$ && "$abi" -ge 1 ]]; then
+        # No securityfs (some containers and VMs): the kernel's answer decides.
+        echo "can't tell whether Landlock is active ($lsm_file is unreadable)"
+    fi
+    if [[ "$abi" == 1 ]]; then
+        echo "Landlock here is ABI 1, and a read-write folder needs ABI 2 (Linux 5.19 or newer)"
     fi
 }
 

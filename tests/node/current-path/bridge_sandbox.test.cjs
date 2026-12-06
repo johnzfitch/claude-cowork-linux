@@ -358,7 +358,7 @@ test('appCodeLocation: the folder launch.sh rebuilds from, else the one holding 
   assert.equal(bs.appCodeLocation({ moduleDir: inst + '/.asar-cache/app.asar/cowork', realHome: HOME, fsops: {} }), inst + '/.asar-cache');
 });
 
-test('planBridgeSpawn: a custom install folder is refused, and hidden inside a folder that holds it', () => {
+test('planBridgeSpawn: a custom install folder is refused, and so is a folder that holds it', () => {
   const inst = HOME + '/apps/claude-desktop';
   const fsops = fakeFs({
     dirs: [HOME, HOME + '/apps', HOME + '/apps/other', inst, inst + '/stubs', inst + '/stubs/cowork', inst + '/.asar-cache', HOME + '/proj'],
@@ -376,8 +376,8 @@ test('planBridgeSpawn: a custom install folder is refused, and hidden inside a f
       proj: { path: 'var/home/u/proj', mode: 'rwd' },
     },
   });
-  assert.deepEqual(p.failedMounts.sort(), ['cache', 'install', 'stubs']);
-  assert.deepEqual(p.summary.mounts, ['apps:rwd+1hidden', 'other:rwd', 'proj:rwd']);
+  assert.deepEqual(p.failedMounts.sort(), ['apps', 'cache', 'install', 'stubs']);
+  assert.deepEqual(p.summary.mounts, ['other:rwd', 'proj:rwd']);
   p.release();
   assert.deepEqual(fsops.openFds(), []);
 });
@@ -822,6 +822,32 @@ test('LANDLOCK_HELPER compiles', () => {
   const r = spawnSync('python3', ['-I', '-S', '-c', 'import sys; compile(sys.stdin.read(), "helper", "exec")'], { input: bs.LANDLOCK_HELPER, encoding: 'utf8' });
   if (r.error) return; // no python3 here: the e2e tests skip too
   assert.equal(r.status, 0, r.stderr);
+});
+
+// The helper with the kernel's answer to "which Landlock ABI?" replaced.
+function helperWithAbi(abi, spec) {
+  const prelude = [
+    'import ctypes, sys',
+    'class FakeLibc:',
+    '    def __init__(self): self.syscall = lambda *a: ' + abi,
+    'ctypes.CDLL = lambda *a, **k: FakeLibc()',
+    'helper = sys.argv[1]; sys.argv = ["-c"] + sys.argv[2:]',
+    'exec(compile(helper, "helper", "exec"))',
+  ].join('\n');
+  return spawnSync('python3', ['-I', '-S', '-c', prelude, bs.LANDLOCK_HELPER, JSON.stringify(spec), '/usr/bin/true'], { encoding: 'utf8' });
+}
+
+test('LANDLOCK_HELPER: a read-write folder is refused on Landlock ABI 1 and without Landlock; nothing to guard runs as is', () => {
+  if (spawnSync('python3', ['-c', '']).error || !fs.existsSync('/usr/bin/true')) return; // no python3 here: the e2e tests skip too
+  const guard = { noDelete: ['/tmp'], full: [], device: [] };
+  const old = helperWithAbi(1, guard);
+  assert.equal(old.status, 126, old.stderr);
+  assert.match(old.stderr, /\[bridge-sandbox\] delete protection needs Landlock ABI 2 \(Linux 5\.19 or newer\) and this kernel offers ABI 1/);
+  const none = helperWithAbi(-1, guard);
+  assert.equal(none.status, 126, none.stderr);
+  assert.match(none.stderr, /needs Landlock, which this kernel does not offer/);
+  const nothing = helperWithAbi(1, { noDelete: [], full: [], device: [] });
+  assert.equal(nothing.status, 0, nothing.stderr);
 });
 
 // ---------------------------------------------------------------------------

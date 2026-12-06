@@ -91,12 +91,11 @@
 // or parsed, or "refuse" is malformed, the call is refused.
 //
 // Protected places come in three tiers (lists below). Never mounted: the
-// opt-in file's folder, the app's own state, this install, credential stores
-// and signed-in apps; a folder that is, sits inside, or contains one is
-// refused. Hidden: Claude Desktop's own folders, the user's "refuse" entries
-// and the folder this app's code runs from, wherever it was installed;
-// connecting one (or something inside it) is refused, and a folder that
-// contains one gets it hidden. Read-only: places where a written file
+// opt-in file's folder, the app's own state, this install (wherever it was
+// put), credential stores and signed-in apps; a folder that is, sits inside,
+// or contains one is refused. Hidden: Claude Desktop's own folders and the
+// user's "refuse" entries; connecting one (or something inside it) is
+// refused, and a folder that contains one gets it hidden. Read-only: places where a written file
 // later runs as the user, and folders on $PATH; a folder that is or contains
 // one (or, for the list, sits inside one) is mounted read-only. So a chat
 // can't edit its own opt-ins or plant code for the next login.
@@ -107,10 +106,8 @@
 //
 // Differences from the VM that remain: Landlock refuses a delete with
 // "Permission denied" (EACCES), not "Operation not permitted"; there is no
-// per-host egress allowlist (network is all or nothing); the sandbox's PID 1
-// is bwrap; and on Landlock ABI 1 (Linux 5.13 to 5.18) the kernel refuses any
-// rename or link across folders while the helper's ruleset is in force, in
-// rwd folders and scratch space too (REFER arrived with ABI 2).
+// per-host egress allowlist (network is all or nothing); and the sandbox's
+// PID 1 is bwrap.
 
 const fs = require('fs');
 const os = require('os');
@@ -238,6 +235,10 @@ if not no_delete and not scope_unix:
 libc = ctypes.CDLL(None, use_errno=True)
 libc.syscall.restype = ctypes.c_long
 abi = libc.syscall(444, None, ctypes.c_size_t(0), ctypes.c_uint32(1))
+if no_delete and abi == 1:
+    # ABI 1 refuses every rename or link across folders once a ruleset is in
+    # force, in rwd folders and scratch space too (REFER arrived with ABI 2).
+    die("delete protection needs Landlock ABI 2 (Linux 5.19 or newer) and this kernel offers ABI 1; refusing to run with a read-write folder")
 if no_delete and abi < 1:
     die("delete protection needs Landlock, which this kernel does not offer (" + os.strerror(ctypes.get_errno()) + "); refusing to run with a read-write folder")
 if scope_unix and abi < 6:
@@ -245,7 +246,7 @@ if scope_unix and abi < 6:
 B = lambda n: 1 << n
 WRITE, RMDIR, RMFILE = B(1), B(4), B(5)
 MAKE = B(6) | B(7) | B(8) | B(9) | B(10) | B(11) | B(12)
-REFER = B(13) if abi >= 2 else 0
+REFER = B(13)
 TRUNC = B(14) if abi >= 3 else 0
 HANDLED = (WRITE | RMDIR | RMFILE | MAKE | REFER | TRUNC) if no_delete else 0
 FULL = HANDLED
@@ -405,7 +406,7 @@ function appCodeLocation({ moduleDir = __dirname, realHome, fsops = realFsOps })
 // hide, refuse, readOnly, pathDirs }. `refuse` is the user's list from
 // bridge.json (absolute paths); `optionsDir` is bridge.json's folder and
 // `optionsFile` the file it really is when bridge.json is a symbolic link;
-// `appDir` is appCodeLocation()'s answer, hidden like a "refuse" entry.
+// `appDir` is appCodeLocation()'s answer.
 function buildProtection({
   realHome, passwdHome = realHome, env = {}, fsops = realFsOps,
   refuse = [], optionsDir = null, optionsFile = null, appDir = null,
@@ -424,8 +425,8 @@ function buildProtection({
   const pathDirs = (typeof env.PATH === 'string' ? env.PATH.split(':') : []).filter((p) => path.isAbsolute(p));
   return {
     realHome,
-    never: resolveAll([...NEVER_RELATIVE.flatMap(expand), ...[optionsDir, optionsFile].filter(Boolean)]),
-    hide: resolveAll([...HIDE_RELATIVE.flatMap(expand), ...(appDir ? [appDir] : [])]),
+    never: resolveAll([...NEVER_RELATIVE.flatMap(expand), ...[optionsDir, optionsFile, appDir].filter(Boolean)]),
+    hide: resolveAll(HIDE_RELATIVE.flatMap(expand)),
     refuse: resolveAll(refuse),
     readOnly: resolveAll([...READ_ONLY_RELATIVE.flatMap(expand), ...READ_ONLY_ABSOLUTE]),
     pathDirs: resolveAll(pathDirs),

@@ -151,6 +151,11 @@ assert_has "$out" "$TMP/no/python3 is missing" "missing python3 is reported"
 out=$(bridge_sandbox_problems "$LSM_OFF" "$FAKE_BIN/fake-python")
 assert_has "$out" "Landlock is not active" "Landlock missing from the LSM list is reported"
 
+out=$(FAKE_LANDLOCK_ABI=1 bridge_sandbox_problems "$LSM_ON" "$FAKE_BIN/fake-python")
+assert_has "$out" "Landlock here is ABI 1, and a read-write folder needs ABI 2" "Landlock ABI 1 is reported as too old"
+out=$(FAKE_LANDLOCK_ABI=2 bridge_sandbox_problems "$LSM_ON" "$FAKE_BIN/fake-python")
+assert_eq "$out" "" "Landlock ABI 2 is enough"
+
 out=$(bridge_sandbox_problems "$TMP/no-securityfs/lsm" "$FAKE_BIN/fake-python")
 assert_eq "$out" "" "no securityfs: the kernel's Landlock ABI answer is enough"
 out=$(FAKE_LANDLOCK_ABI=0 bridge_sandbox_problems "$TMP/no-securityfs/lsm" "$FAKE_BIN/fake-python")
