@@ -78,6 +78,11 @@ jobs:
         run: bash tests/test-launcher-flags.sh
       - name: Extract staging/swap tests
         run: bash tests/test-extract-swap.sh
+      # --doctor warns at startup when a linked claude.ai chat would find no
+      # home folders (#172 automount patch missing) or have every device_bash
+      # command refused (no bubblewrap 0.10+, Landlock or python3).
+      - name: Doctor bridge checks
+        run: bash tests/test-doctor.sh
 
       # The AUR package's root-owned Helpers/disclaimer is the one exec path the
       # in-process exec-capability registry does not mediate, so it must stay

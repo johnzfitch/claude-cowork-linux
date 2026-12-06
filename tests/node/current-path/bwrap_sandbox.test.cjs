@@ -161,7 +161,9 @@ test('the swift stub requires every cowork module at the same depth', () => {
   const reqs = [...src.matchAll(/require\('((?:\.\.\/)+)cowork\//g)].map((m) => m[1]);
   assert.ok(reqs.length > 5);
   assert.deepEqual([...new Set(reqs)], ['../../../../']);
-  assert.match(src, /\{ wrapWithBwrap \} = require\('\.\.\/\.\.\/\.\.\/\.\.\/cowork\/process_manager\.js'\)/);
+  assert.match(src, /\{ wrapWithBwrap(?:, \w+)* \} = require\('\.\.\/\.\.\/\.\.\/\.\.\/cowork\/process_manager\.js'\)/);
+  // device_bash's sandbox (bridge_sandbox.js) is loaded the same way.
+  assert.match(src, /require\('\.\.\/\.\.\/\.\.\/\.\.\/cowork\/bridge_sandbox\.js'\)/);
 });
 
 // ---------------------------------------------------------------------------

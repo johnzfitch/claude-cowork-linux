@@ -400,6 +400,55 @@ Status: the profile is covered by `tests/node/current-path/bwrap_sandbox.test.cj
 
 </details>
 
+<details>
+<summary><strong>What can a claude.ai chat linked to this computer do here? (<code>device_bash</code>)</strong></summary>
+
+A claude.ai chat (claude.ai/code, or Claude on your phone) can be linked to this computer through Claude Desktop and run shell commands with `device_bash`. On macOS those run in the Cowork VM. Here they run in a bubblewrap sandbox built to match it. The sandbox is always on and independent of `CLAUDE_COWORK_SANDBOX`. If it can't be built, the command is **refused** (exit 126, `[bridge-sandbox]` and the reason on stderr) and nothing runs. `claude-desktop --doctor` warns at startup when that would happen.
+
+What a command sees:
+
+- `$HOME` is `/sessions/<chat>`, an empty in-memory folder that is wiped after every call (the VM keeps it between calls). The folders you connected are at `$HOME/mnt/<name>`. Your real home, `~/.ssh`, the session D-Bus and the display are not there. `/usr` and `/etc` are readable. Everything else is read-only.
+- Folders connected read-only can't be written. Read-write folders can be written but nothing can be deleted or moved out of them until you grant delete permission in the chat. The refusal says "Permission denied" (the VM says "Operation not permitted"). `git commit` needs delete permission, because git removes its lock files.
+- In-memory space is capped per call: `/tmp` 512 MiB, `$HOME` 512 MiB, `/var/tmp` and `/dev/shm` 64 MiB each. Memory used by the processes themselves is not capped.
+- Tools you installed under your home (Homebrew, `~/.local/bin`, npm globals) aren't visible; system tools in `/usr` are.
+- Any folder name works, including spaces, brackets, quotes and non-ASCII letters (`Photos (2024)`, `Données`).
+- When a connected folder contains something Claude Desktop protects, such as `~/Documents/Claude`, the app asks for it to be hidden. The folder keeps its access; the hidden folder shows up empty and locked, a hidden file can't be opened, and neither can be changed, moved or removed. If the hidden item sits inside a subfolder, the folder runs without delete permission for that call, so the subfolder can't be renamed out from under the cover.
+
+Folders a chat can't connect, in three tiers:
+
+- **Never:** your home itself, shallow paths such as `/var/home`, credential stores and signed-in apps (`~/.ssh`, `~/.gnupg`, `~/.cargo`, `~/.config/git`, cloud and container credentials, keyrings, browser profiles, Flatpak app data in `~/.var`, Steam), Claude's own folders (`~/.claude`, `~/.config/Claude`), this install and its logs. A folder that sits inside one of these, or contains one (such as `~/.config` or `~/.local`), is refused too.
+- **Hidden:** `~/Claude` and `~/Documents/Claude`, plus anything in your own `"refuse"` list (below). Connecting one is refused; a folder that contains one, such as `~/Documents`, gets it hidden.
+- **Read-only:** folders where a file written now runs later as you: `~/bin`, `~/.local/bin`, `~/.local/lib`, `~/.npm-global`, `~/.pyenv`, `~/.nvm`, `~/.rustup`, Homebrew (`/home/linuxbrew/.linuxbrew`), autostart folders, systemd user units, `~/.config/environment.d`, Flatpak and KDE plug-in folders, `~/.local/share/applications`, `~/.bashrc.d`, `~/.config/fish` and editor plug-in folders. A folder that is, sits inside or contains one is mounted read-only, whatever access you granted. So is a folder that is or contains a folder on Claude Desktop's `PATH` (your shell's own `PATH` additions may not be in it). The trace log says why a folder came up read-only.
+
+These lists also apply under `$XDG_CONFIG_HOME`, `$XDG_DATA_HOME` and `$XDG_STATE_HOME`, and at the real location when one of them is a symbolic link. A folder is also refused when its path contains a symbolic link anywhere below your home, so a chat can't turn one connected folder into another by swapping in a link. The lists are a safety net, not a complete one: connect project folders, not configuration folders.
+
+Opt-ins live in `~/.config/claude-cowork/bridge.json` (a chat can't connect that folder, so it can't change them):
+
+```json
+{ "network": true, "readOnlyFiles": ["~/.clasprc.json"], "refuse": ["~/dev/claude-warden"] }
+```
+
+If the file exists but can't be read, isn't valid JSON, or has a malformed `"refuse"`, every `device_bash` call is refused until you fix it, so a typo can't silently drop your refuse list.
+
+- `"network": true` shares this computer's network with the sandbox. That is more than the internet: it reaches your LAN (a NAS, a router's admin page, printers) and every service listening on localhost, such as a local AI server or a TTS service on `127.0.0.1:3000`. There is no per-host allowlist, so any linked chat with a folder connected can send that folder's contents anywhere. On kernels with Landlock ABI 6 (check with the doctor) the sandbox can't connect to abstract Unix sockets opened outside it, such as an X11 or D-Bus abstract socket; on older kernels it can, and the trace log says so.
+- `"readOnlyFiles"` makes single files available read-only at the same place under the sandbox `$HOME`, for tools that need a credential file. They must be real files under your home, not symbolic links.
+- `"refuse"` lists folders (or files) a chat may never see, as `~/...` or absolute paths: your own guard scripts, a private repository. Connecting one, or a folder inside one, is refused; a connected folder that contains one gets it hidden. It wins over `"readOnlyFiles"`.
+
+Files a chat writes into a connected folder are not sandboxed when **you** run them later: `package.json` scripts, a `Makefile`, `.git/hooks` (when the repository is inside the folder), `.envrc`, editor task files, shell scripts. The same is true on the official app. Read what changed before you run it.
+
+Requirements: bubblewrap 0.10.0 or newer with unprivileged user namespaces, Landlock (Linux 5.13 or newer, active in `/sys/kernel/security/lsm`) and `/usr/bin/python3`, which applies the delete guard.
+
+```bash
+claude-desktop --doctor | grep -E 'device_bash|Automount'
+grep '\[bridge-sandbox\]' ~/.local/state/claude-cowork/logs/claude-swift-trace.log | tail -5   # mounts, network, refusals
+```
+
+Before this sandbox, `device_bash` ran as plain host bash in the install directory, with your home, session bus and network, and never mounted the connected folders.
+
+Status: covered by `tests/node/current-path/bridge_sandbox.test.cjs`, including end-to-end runs under real bwrap and Landlock, and tested with a linked chat on Bazzite (Fedora Atomic) only. Reports from other distributions welcome.
+
+</details>
+
 ---
 
 ## Desktop Environment
