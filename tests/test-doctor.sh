@@ -110,11 +110,11 @@ assert_eq "$out" "" "bwrap probe passes, Landlock listed, python present: no pro
 
 FAKE_BWRAP_LOG="$TMP/bwrap-args" bridge_sandbox_problems "$LSM_ON" "$FAKE_BIN/fake-python" >/dev/null
 args=" $(tr '\n' ' ' < "$TMP/bwrap-args")"
-for opt in --unshare-user --disable-userns --size --tmpfs --ro-bind-fd --remount-ro; do
+for opt in --unshare-user --disable-userns --size --tmpfs --ro-bind-fd --remount-ro --perms; do
     assert_has "$args" " $opt " "the probe uses $opt, like a real call"
 done
 # The module's probe must not need an option the doctor doesn't try.
-for opt in --unshare-user --disable-userns --size --ro-bind-fd --remount-ro; do
+for opt in --unshare-user --disable-userns --size --ro-bind-fd --remount-ro --perms; do
     if grep -q -- "'$opt'" "$REPO_ROOT/stubs/cowork/bridge_sandbox.js"; then
         pass "bridge_sandbox.js uses $opt and the doctor probes it"
     else

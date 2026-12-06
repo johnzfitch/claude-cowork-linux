@@ -39,6 +39,24 @@
 // rights for caches and scratch files, and those must not leak onto an "rw"
 // folder mounted beneath it.
 //
+// Folder names are the app's: the folder's own name (with its parent
+// prepended, "parent--name", when two collide), any characters except "/",
+// "\" and NUL. Only names that can't be one path component are refused.
+//
+// Mount modes are the app's grammar: ro, rw or rwd, optionally followed by
+// "+hide" or "+hide+glob" with a `hide` list. The app sends a hide list when
+// a connected folder contains something it protects (a credential folder,
+// its own data, ~/Documents/Claude): the VM must keep those out of reach.
+// Each hidden folder gets an empty, read-only, mode-000 tmpfs on top; each
+// hidden file gets /dev/null bound over it (unreadable in the sandbox). Both
+// are mount points, so they can't be removed or renamed. Hidden paths are
+// resolved through the folder's own open descriptor, never followed through
+// a symbolic link; a glob entry ("match": "leaf-glob") is expanded against
+// the folder's contents when the call starts. An unknown mode, a malformed
+// hide entry or more than MAX_HIDDEN items refuses the folder. A folder with
+// delete rights that hides something inside a subfolder runs without them,
+// so the subfolder can't be renamed out from under its cover.
+//
 // Which folder gets mounted: the path the app sends must already be the real
 // path. The one difference allowed is the home prefix spelled as the passwd
 // home (/home/u) when the real home is elsewhere (/var/home/u); below it, no
@@ -98,11 +116,16 @@ const TMP_SIZE = 512 * MIB; //      /tmp
 const VAR_TMP_SIZE = 64 * MIB; //   /var/tmp
 const HOME_SIZE = 512 * MIB; //     /sessions, which holds the sandbox HOME
 const SHM_SIZE = 64 * MIB; //       /dev/shm
+const HIDE_SIZE = 4096; //          each hidden folder's stand-in (read-only, empty)
+
+// Most items one folder may hide (after glob expansion); more refuses it.
+const MAX_HIDDEN = 256;
 
 // Bubblewrap options this plan uses and the release that added each (checked
-// in bubblewrap's git history): --remount-ro 0.1.2, --size 0.7.0,
-// --disable-userns 0.8.0, --bind-fd/--ro-bind-fd 0.10.0. The probe below
-// refuses device_bash on anything that lacks one of them.
+// in bubblewrap's git history): --remount-ro 0.1.2, --perms 0.5.0 (applies to
+// --tmpfs), --size 0.7.0 (from then on --perms and --size may both precede one
+// --tmpfs), --disable-userns 0.8.0, --bind-fd/--ro-bind-fd 0.10.0. The probe
+// below refuses device_bash on anything that lacks one of them.
 const MIN_BWRAP_VERSION = '0.10.0';
 
 // Linux open(2) flag, not exposed by Node: same value on x86_64 and aarch64.
@@ -259,6 +282,19 @@ const realFsOps = {
     }
   },
   close: (fd) => fs.closeSync(fd),
+  // What sits at `rel` inside the directory held by `fd` (an O_PATH fd from
+  // openNoFollow): 'dir', 'file', 'symlink', 'other', or null if nothing.
+  // Walks through /proc/self/fd/<fd>, so it looks inside that exact folder.
+  kindIn: (fd, rel) => {
+    let st;
+    try { st = fs.lstatSync('/proc/self/fd/' + fd + '/' + rel); } catch (e) {
+      if (e && (e.code === 'ENOENT' || e.code === 'ENOTDIR')) return null;
+      throw e;
+    }
+    return st.isSymbolicLink() ? 'symlink' : st.isDirectory() ? 'dir' : st.isFile() ? 'file' : 'other';
+  },
+  // Names in the directory at `rel` ('' for the folder itself) inside `fd`.
+  readdirIn: (fd, rel) => fs.readdirSync('/proc/self/fd/' + fd + (rel ? '/' + rel : '')),
 };
 
 function within(child, parent) {
@@ -288,8 +324,72 @@ function mountRefusal(realPath, realHome) {
   return null;
 }
 
-function normalizeMode(mode) {
-  return mode === 'ro' || mode === 'rw' || mode === 'rwd' ? mode : 'ro';
+// A name the app can send for a connected folder becomes one path component
+// under /bridge/mnt: anything but "/", "\" and NUL (the app's own rule), no
+// control characters (they'd garble logs), not "." or "..", at most 255
+// bytes (a file name's limit).
+function validMountName(name) {
+  return typeof name === 'string' && name !== '' && name !== '.' && name !== '..'
+    && !/[/\\\x00-\x1f\x7f]/.test(name) && Buffer.byteLength(name, 'utf8') <= 255;
+}
+
+// "ro" | "rw" | "rwd", optionally "+hide" or "+hide+glob" (the app's
+// grammar). { base, hides } or null for anything else.
+function parseMountMode(mode) {
+  const m = /^(ro|rw|rwd)(\+hide(\+glob)?)?$/.exec(typeof mode === 'string' ? mode : '');
+  return m ? { base: m[1], hides: !!m[2] } : null;
+}
+
+// Case-insensitive match of one name against a leaf glob (* and ?).
+function globToRegExp(glob) {
+  const body = glob.split('').map((c) => (c === '*' ? '.*' : c === '?' ? '.' : c.replace(/[\\^$.|+(){}[\]]/g, '\\$&'))).join('');
+  return new RegExp('^' + body + '$', 'is');
+}
+
+// The app's hide list for one folder -> [{ rel, kind: 'dir' | 'file' }] of
+// items that exist now, or { refused: reason }. Every component is checked
+// with lstat through the folder's fd: a missing item has nothing to hide, and
+// a symbolic link on the way is skipped (inside the sandbox it can only lead
+// to places the sandbox already shows).
+function resolveHidden(fd, hide, fsops, log, name) {
+  if (hide === undefined) return { hidden: [] };
+  if (!Array.isArray(hide)) return { refused: 'hide list is not a list' };
+  const out = new Map();
+  for (const entry of hide) {
+    const rel = entry && typeof entry === 'object' ? entry.path : undefined;
+    const glob = entry && typeof entry === 'object' && entry.match === 'leaf-glob';
+    if (entry && typeof entry === 'object' && entry.match !== undefined && !glob) {
+      return { refused: 'unknown hide match "' + String(entry.match) + '"' };
+    }
+    if (typeof rel !== 'string' || rel === '' || rel.includes('\0')) return { refused: 'malformed hide entry' };
+    const parts = rel.split('/');
+    if (parts.some((p) => p === '' || p === '.' || p === '..')) return { refused: 'malformed hide entry' };
+    const parentParts = parts.slice(0, -1);
+    let blocked = false;
+    for (let i = 1; i <= parentParts.length; i += 1) {
+      const k = fsops.kindIn(fd, parentParts.slice(0, i).join('/'));
+      if (k !== 'dir') { blocked = true; if (k === 'symlink') log('mount ' + name + ': hidden item ' + rel + ' is behind a symbolic link; skipped'); break; }
+    }
+    if (blocked) continue;
+    const leaves = [];
+    if (glob) {
+      const re = globToRegExp(parts[parts.length - 1]);
+      let names;
+      try { names = fsops.readdirIn(fd, parentParts.join('/')); } catch (_) { names = []; }
+      for (const n of names) if (re.test(n)) leaves.push(n);
+    } else {
+      leaves.push(parts[parts.length - 1]);
+    }
+    for (const leaf of leaves) {
+      const itemRel = [...parentParts, leaf].join('/');
+      const k = fsops.kindIn(fd, itemRel);
+      if (k === null) continue;
+      if (k === 'symlink') { log('mount ' + name + ': hidden item ' + itemRel + ' is a symbolic link; skipped'); continue; }
+      out.set(itemRel, { rel: itemRel, kind: k === 'dir' ? 'dir' : 'file' });
+      if (out.size > MAX_HIDDEN) return { refused: 'more than ' + MAX_HIDDEN + ' hidden items' };
+    }
+  }
+  return { hidden: [...out.values()] };
 }
 
 // The real path a sent path must have: itself, except that a passwd-home
@@ -346,14 +446,21 @@ function resolveBridgeMounts(additionalMounts, { realHome, passwdHome = realHome
   return { mounts, failed };
 }
 
-// One connected folder: { name, hostPath, mode, fd } or null (logged).
+// One connected folder: { name, hostPath, mode, fd, hidden } or null (logged).
 function resolveOneMount(name, info, ctx, log) {
   const rel = info && typeof info === 'object' ? info.path : info;
-  const mode = normalizeMode(info && typeof info === 'object' ? info.mode : undefined);
-  if (typeof name !== 'string' || !/^[A-Za-z0-9._ -]{1,128}$/.test(name) || name === '.' || name === '..') {
+  if (!validMountName(name)) {
     log('mount refused (bad name)');
     return null;
   }
+  const rawMode = info && typeof info === 'object' ? info.mode : 'ro';
+  const parsed = parseMountMode(rawMode);
+  if (!parsed) {
+    log('mount ' + name + ' refused (unknown mode "' + String(rawMode) + '")');
+    return null;
+  }
+  const mode = parsed.base;
+  const hideList = info && typeof info === 'object' ? info.hide : undefined;
   if (typeof rel !== 'string' || rel === '' || rel.split('/').includes('..')) {
     log('mount ' + name + ' refused (bad path)');
     return null;
@@ -378,7 +485,27 @@ function resolveOneMount(name, info, ctx, log) {
     log('mount ' + name + ' refused (' + why + ')');
     return null;
   }
-  return { name, hostPath: found.real, mode, fd: found.fd };
+  let hidden;
+  try {
+    const h = resolveHidden(found.fd, hideList, ctx.fsops, log, name);
+    if (h.refused) {
+      closeAll(ctx.fsops, [found.fd]);
+      log('mount ' + name + ' refused (' + h.refused + ')');
+      return null;
+    }
+    hidden = h.hidden;
+  } catch (e) {
+    closeAll(ctx.fsops, [found.fd]);
+    throw e;
+  }
+  // A cover is a mount point, so it can't be moved, but a subfolder holding
+  // one can: with delete rights a chat could rename it and the next call
+  // would find nothing to hide. Without delete rights (rw) it can't.
+  if (mode === 'rwd' && hidden.some((x) => x.rel.includes('/'))) {
+    log('mount ' + name + ': hides an item inside a subfolder; delete rights dropped (rw)');
+    return { name, hostPath: found.real, mode: 'rw', fd: found.fd, hidden };
+  }
+  return { name, hostPath: found.real, mode, fd: found.fd, hidden };
 }
 
 function closeAll(fsops, fds) {
@@ -521,6 +648,13 @@ function buildBridgeSandbox({
   for (const m of mounts) {
     const dest = BRIDGE_MOUNT_ROOT + '/' + m.name;
     args.push(m.mode === 'ro' ? '--ro-bind-fd' : '--bind-fd', childFd(m.fd, 'folder ' + m.name), dest);
+    // Items the app hides inside this folder: covered by mounts, so they
+    // can't be read, written, removed or renamed from inside the sandbox.
+    for (const h of m.hidden || []) {
+      const at = dest + '/' + h.rel;
+      if (h.kind === 'dir') args.push('--perms', '0000', '--size', String(HIDE_SIZE), '--tmpfs', at, '--remount-ro', at);
+      else args.push('--ro-bind', '/dev/null', at);
+    }
     if (m.mode === 'rwd') full.push(dest);
     else if (m.mode === 'rw') noDelete.push(dest);
   }
@@ -567,7 +701,7 @@ function buildBridgeSandbox({
       network: !!options.network,
       landlock: deleteGuard,
       scopedAbstractUnix: scope,
-      mounts: mounts.map((m) => m.name + ':' + m.mode),
+      mounts: mounts.map((m) => m.name + ':' + m.mode + ((m.hidden || []).length ? '+' + m.hidden.length + 'hidden' : '')),
       readOnlyFiles: (options.readOnlyFiles || []).map((f) => '~/' + f.homeRelative),
     },
   };
@@ -584,7 +718,8 @@ function firstLine(s) {
 let cachedProbe = null;
 
 // Runs the same bwrap options a real call uses (one read-only folder bound by
-// fd, `true` as the script). { ok: true } or { ok: false, reason }. Only a
+// fd, with one hidden folder and one hidden file inside it; `true` as the
+// script). { ok: true } or { ok: false, reason }. Only a
 // success is cached, so a fixed machine works without restarting the app.
 function probeBridgeSandbox({ spawnSync = require('child_process').spawnSync, fsops = realFsOps, refresh = false } = {}) {
   if (cachedProbe && !refresh) return cachedProbe;
@@ -594,7 +729,9 @@ function probeBridgeSandbox({ spawnSync = require('child_process').spawnSync, fs
     probeFd = fsops.openNoFollow('/').fd;
     const plan = buildBridgeSandbox({
       processName: 'rcw-probe', script: 'true',
-      mounts: [{ name: 'probe', hostPath: '/', mode: 'ro', fd: probeFd }],
+      // One hidden folder and one hidden file, as the app's hide lists ask.
+      mounts: [{ name: 'probe', hostPath: '/', mode: 'ro', fd: probeFd,
+        hidden: [{ rel: 'usr', kind: 'dir' }, { rel: 'etc/passwd', kind: 'file' }] }],
       options: { network: false, readOnlyFiles: [] },
       appEnv: {}, user: 'probe', lang: 'C.UTF-8', python: null,
       roots: rootEntries(fsops), resolver: null,
@@ -703,9 +840,11 @@ function planBridgeSpawn({
 module.exports = {
   BRIDGE_MOUNT_ROOT,
   BRIDGE_PROCESS_NAME_RE,
+  HIDE_SIZE,
   HOME_SIZE,
   LANDLOCK_HELPER,
   LANDLOCK_SCOPE_ABI,
+  MAX_HIDDEN,
   MIN_BWRAP_VERSION,
   PROTECTED_RELATIVE,
   SHM_SIZE,
@@ -717,9 +856,11 @@ module.exports = {
   isBridgeProcessName,
   loadBridgeOptions,
   mountRefusal,
+  parseMountMode,
   planBridgeSpawn,
   probeBridgeSandbox,
   probeLandlockAbi,
   realFsOps,
   resolveBridgeMounts,
+  validMountName,
 };

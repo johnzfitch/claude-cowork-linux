@@ -1324,7 +1324,9 @@ automount_patch_state() {
 
 # Runs bubblewrap with the options a device_bash call uses
 # (stubs/cowork/bridge_sandbox.js): a user namespace with nested ones
-# disabled, a size-capped tmpfs, a folder bound by fd, a read-only root.
+# disabled, size-capped tmpfs mounts (/dev/shm, /tmp), a folder bound by fd
+# with one hidden folder (a mode-000 read-only tmpfs) and one hidden file
+# (/dev/null bound over it) inside, and a read-only /dev and root.
 # Needs bubblewrap 0.10.0 or newer and unprivileged user namespaces.
 bridge_bwrap_probe() {
     local roots=() d
@@ -1338,8 +1340,13 @@ bridge_bwrap_probe() {
     bwrap --unshare-user --disable-userns --unshare-pid --unshare-net \
         --die-with-parent --clearenv \
         --ro-bind /usr /usr "${roots[@]}" \
-        --proc /proc --dev /dev --size 1048576 --tmpfs /tmp \
-        --ro-bind-fd 3 /probe --remount-ro / \
+        --proc /proc --dev /dev \
+        --size 1048576 --tmpfs /dev/shm --remount-ro /dev \
+        --size 1048576 --tmpfs /tmp \
+        --ro-bind-fd 3 /probe \
+        --perms 0000 --size 4096 --tmpfs /probe/usr --remount-ro /probe/usr \
+        --ro-bind /dev/null /probe/etc/passwd \
+        --remount-ro / \
         -- /usr/bin/true 3</
 }
 

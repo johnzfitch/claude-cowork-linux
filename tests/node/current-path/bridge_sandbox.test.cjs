@@ -43,8 +43,19 @@ function fakeFs({ dirs = [], files = {}, links = {} } = {}) {
     const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e;
   };
   const open = new Set();
+  const openPaths = new Map();
   let nextFd = 100;
+  const kindAt = (p) => (links[p] ? 'symlink' : d.has(p) ? 'dir' : has(p) ? 'file' : null);
   return {
+    // Inside an opened folder, without following links (resolveHidden checks
+    // each component itself).
+    kindIn: (fd, rel) => kindAt(path.join(openPaths.get(fd), rel)),
+    readdirIn: (fd, rel) => {
+      const dir = path.join(openPaths.get(fd), rel);
+      if (kindAt(dir) !== 'dir') { const e = new Error('ENOTDIR'); e.code = 'ENOTDIR'; throw e; }
+      return [...d, ...Object.keys(files), ...Object.keys(links)]
+        .filter((p) => path.dirname(p) === dir).map((p) => path.basename(p));
+    },
     realpath: (p) => { const r = resolve(p); statOf(r); return r; },
     stat: (p) => statOf(resolve(p)),
     lstat: (p) => (links[p] ? { isSymbolicLink: () => true, isDirectory: () => false } : statOf(p)),
@@ -64,6 +75,7 @@ function fakeFs({ dirs = [], files = {}, links = {} } = {}) {
       else { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; }
       const fd = nextFd++;
       open.add(fd);
+      openPaths.set(fd, full);
       return { fd, kind, real: full };
     },
     close: (fd) => { if (!open.delete(fd)) throw new Error('EBADF ' + fd); },
@@ -102,20 +114,96 @@ test('classifyBridgeSpawn: anything else claiming an rcw- name is refused, not r
 // ---------------------------------------------------------------------------
 const strip = (mounts) => mounts.map(({ fd, ...rest }) => rest);
 
-test('resolveBridgeMounts: root-relative paths (Desktop >= 1.569) resolve; modes kept; unknown mode -> ro; each holds an open fd', () => {
+test('resolveBridgeMounts: root-relative paths (Desktop >= 1.569) resolve; modes kept; an unknown mode is refused; each holds an open fd', () => {
   const fsops = fakeFs({ dirs: [HOME + '/proj', HOME + '/docs', HOME + '/odd'] });
   const { mounts, failed } = bs.resolveBridgeMounts({
     proj: { path: 'var/home/u/proj', mode: 'rw' },
     docs: { path: 'var/home/u/docs', mode: 'rwd' },
     odd: { path: 'var/home/u/odd', mode: 'weird' },
   }, { realHome: HOME, fsops });
-  assert.deepEqual(failed, []);
+  assert.deepEqual(failed, ['odd']);
   assert.deepEqual(strip(mounts), [
-    { name: 'proj', hostPath: HOME + '/proj', mode: 'rw' },
-    { name: 'docs', hostPath: HOME + '/docs', mode: 'rwd' },
-    { name: 'odd', hostPath: HOME + '/odd', mode: 'ro' },
+    { name: 'proj', hostPath: HOME + '/proj', mode: 'rw', hidden: [] },
+    { name: 'docs', hostPath: HOME + '/docs', mode: 'rwd', hidden: [] },
   ]);
   assert.deepEqual(fsops.openFds().sort(), mounts.map((m) => m.fd).sort());
+});
+
+test('validMountName: any single path component the app can send, nothing else', () => {
+  for (const ok of ['Photos (2024)', "Bruce's notes", 'Données', 'Документы', 'a&b #1, c+d', 'dev--claude-test', 'x'.repeat(255), '.hidden', 'outputs']) {
+    assert.equal(bs.validMountName(ok), true, JSON.stringify(ok));
+  }
+  for (const bad of ['', '.', '..', 'a/b', 'a\\b', 'a\0b', 'a\nb', 'tab\there', 'é'.repeat(128), 42, undefined]) {
+    assert.equal(bs.validMountName(bad), false, JSON.stringify(bad));
+  }
+});
+
+test('parseMountMode: the app\'s grammar (ro|rw|rwd, +hide, +hide+glob), nothing else', () => {
+  assert.deepEqual(bs.parseMountMode('ro'), { base: 'ro', hides: false });
+  assert.deepEqual(bs.parseMountMode('rw+hide'), { base: 'rw', hides: true });
+  assert.deepEqual(bs.parseMountMode('rwd+hide+glob'), { base: 'rwd', hides: true });
+  for (const bad of ['rw+glob', 'RW', 'rw+hide+x', 'rw ', '', undefined, null, 1]) assert.equal(bs.parseMountMode(bad), null, String(bad));
+});
+
+test('resolveBridgeMounts: rw+hide keeps the folder read-write and lists what to hide; missing items and links are skipped', () => {
+  const fsops = fakeFs({
+    dirs: [HOME + '/Documents', HOME + '/Documents/Claude', HOME + '/Documents/a', HOME + '/real'],
+    files: { [HOME + '/Documents/a/key']: 'k' },
+    links: { [HOME + '/Documents/linked']: HOME + '/real', [HOME + '/Documents/viaLink']: HOME + '/real' },
+  });
+  const logs = [];
+  const { mounts, failed } = bs.resolveBridgeMounts({
+    Documents: {
+      path: 'var/home/u/Documents', mode: 'rw+hide',
+      hide: [{ path: 'Claude' }, { path: 'a/key' }, { path: 'gone' }, { path: 'linked' }, { path: 'viaLink/x' }],
+    },
+  }, { realHome: HOME, fsops, log: (m) => logs.push(m) });
+  assert.deepEqual(failed, []);
+  assert.equal(mounts[0].mode, 'rw');
+  assert.deepEqual(mounts[0].hidden, [{ rel: 'Claude', kind: 'dir' }, { rel: 'a/key', kind: 'file' }]);
+  assert.equal(logs.filter((l) => /symbolic link; skipped/.test(l)).length, 2, logs.join('\n'));
+});
+
+test('resolveBridgeMounts: rwd keeps delete rights when it hides only top-level items, and drops them for an item inside a subfolder', () => {
+  const fsops = fakeFs({ dirs: [HOME + '/a', HOME + '/a/Claude', HOME + '/a/s', HOME + '/a/s/x'] });
+  const logs = [];
+  const { mounts } = bs.resolveBridgeMounts({
+    top: { path: 'var/home/u/a', mode: 'rwd+hide', hide: [{ path: 'Claude' }] },
+    deep: { path: 'var/home/u/a', mode: 'rwd+hide', hide: [{ path: 's/x' }] },
+    deepGone: { path: 'var/home/u/a', mode: 'rwd+hide', hide: [{ path: 's/missing' }] },
+  }, { realHome: HOME, fsops, log: (m) => logs.push(m) });
+  assert.deepEqual(mounts.map((m) => m.name + ':' + m.mode), ['top:rwd', 'deep:rw', 'deepGone:rwd']);
+  assert.deepEqual(logs, ['mount deep: hides an item inside a subfolder; delete rights dropped (rw)']);
+});
+
+test('resolveBridgeMounts: a leaf-glob hide entry is expanded against the folder (case-insensitive)', () => {
+  const fsops = fakeFs({
+    dirs: [HOME + '/top'],
+    files: { [HOME + '/top/.claude.json']: '', [HOME + '/top/.Claude-x.json.bak']: '', [HOME + '/top/claude.json']: '', [HOME + '/top/notes.txt']: '' },
+  });
+  const { mounts } = bs.resolveBridgeMounts({
+    top: { path: 'var/home/u/top', mode: 'rw+hide+glob', hide: [{ path: '.claude*.json*', match: 'leaf-glob' }] },
+  }, { realHome: HOME, fsops });
+  assert.deepEqual(mounts[0].hidden.map((h) => h.rel).sort(), ['.Claude-x.json.bak', '.claude.json']);
+});
+
+test('resolveBridgeMounts: a malformed hide list, an unknown match or too many items refuses the folder and closes its fd', () => {
+  const many = {};
+  for (let i = 0; i <= bs.MAX_HIDDEN; i += 1) many[HOME + '/big/f' + i] = '';
+  const fsops = fakeFs({ dirs: [HOME + '/a', HOME + '/big'], files: many });
+  const cases = {
+    notList: { path: 'var/home/u/a', mode: 'rw+hide', hide: 'Claude' },
+    dotdot: { path: 'var/home/u/a', mode: 'rw+hide', hide: [{ path: '../x' }] },
+    absolute: { path: 'var/home/u/a', mode: 'rw+hide', hide: [{ path: '/etc' }] },
+    empty: { path: 'var/home/u/a', mode: 'rw+hide', hide: [{ path: '' }] },
+    match: { path: 'var/home/u/a', mode: 'rw+hide', hide: [{ path: 'x', match: 'regex' }] },
+    big: { path: 'var/home/u/big', mode: 'rw+hide+glob', hide: [{ path: 'f*', match: 'leaf-glob' }] },
+    badMode: { path: 'var/home/u/a', mode: 'rw+hide+x' },
+  };
+  const { mounts, failed } = bs.resolveBridgeMounts(cases, { realHome: HOME, fsops });
+  assert.deepEqual(mounts, []);
+  assert.deepEqual(failed.sort(), Object.keys(cases).sort());
+  assert.deepEqual(fsops.openFds(), []);
 });
 
 test('resolveBridgeMounts: the passwd home spelling (/home/u) is accepted where the real home is /var/home/u', () => {
@@ -342,6 +430,20 @@ test('plan: every tmpfs is capped (--size right before --tmpfs); /dev and the ro
   assert.deepEqual(before.slice(lastRemount + 2, lastRemount + 4), ['--chdir', '/sessions/rcw-abc'], 'root goes read-only after every mount');
 });
 
+test('plan: hidden items are covered after their folder is bound: a locked empty tmpfs for a folder, /dev/null for a file', () => {
+  const { args, summary } = plan({
+    mounts: [{ name: 'Documents', hostPath: HOME + '/Documents', mode: 'rw', fd: 10, hidden: [{ rel: 'Claude', kind: 'dir' }, { rel: 'a/.claude.json', kind: 'file' }] }],
+  });
+  const before = setup(args);
+  const bound = before.indexOf('/bridge/mnt/Documents');
+  const at = before.indexOf('/bridge/mnt/Documents/Claude');
+  assert.ok(bound > 0 && at > bound, 'cover comes after the bind it sits on');
+  assert.deepEqual(before.slice(at - 5, at + 3), ['--perms', '0000', '--size', String(bs.HIDE_SIZE), '--tmpfs', '/bridge/mnt/Documents/Claude', '--remount-ro', '/bridge/mnt/Documents/Claude']);
+  assert.deepEqual(pairs(before, '--ro-bind').filter(([s]) => s === '/dev/null'), [['/dev/null', '/bridge/mnt/Documents/a/.claude.json']]);
+  assert.ok(at < before.lastIndexOf('--remount-ro'), 'root goes read-only last');
+  assert.deepEqual(summary.mounts, ['Documents:rw+2hidden']);
+});
+
 test('plan: an rw folder runs bash under the Landlock helper; rw is no-delete, rwd and scratch are full', () => {
   const { args, summary } = plan();
   assert.equal(summary.landlock, true);
@@ -448,7 +550,8 @@ test('probeBridgeSandbox: reports a missing or too old bwrap with its own messag
   let seen;
   const good = (cmd, args, opts) => { calls += 1; seen = { cmd, args, opts }; return { status: 0, stderr: '' }; };
   assert.deepEqual(bs.probeBridgeSandbox({ fsops, spawnSync: good }), { ok: true });
-  for (const f of ['--unshare-user', '--disable-userns', '--size', '--ro-bind-fd', '--remount-ro']) assert.ok(seen.args.includes(f), f);
+  for (const f of ['--unshare-user', '--disable-userns', '--size', '--ro-bind-fd', '--remount-ro', '--perms']) assert.ok(seen.args.includes(f), f);
+  assert.ok(seen.args.includes('/dev/null'), 'the probe also hides a file, as a hide list does');
   assert.equal(seen.opts.stdio.length, 4, 'the probe passes one fd, like a real call');
   bs.probeBridgeSandbox({ fsops, spawnSync: good });
   assert.equal(calls, 3, 'success is cached');
@@ -723,6 +826,76 @@ test('e2e: a read-only file opt-in is bound by fd; one swapped for a link is ski
   const r = runPlan(p);
   assert.equal(r.status, 0, r.stderr);
   assert.equal(r.stdout, 'TOKEN\nRO\nNO_CFG\n');
+});
+
+// ~/Documents arrives as "rw+hide" with ~/Documents/Claude in its hide list.
+// Before, that mode fell back to read-only and Claude/ was readable.
+test('e2e: an rw+hide folder stays writable; hidden items read as nothing and cannot be changed or removed', { skip: SKIP || false }, (t) => {
+  for (const base of ['rw', 'rwd']) {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-hide-'));
+    t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+    const home = makeHome(root);
+    const docs = path.join(home, 'Documents');
+    fs.mkdirSync(path.join(docs, 'Claude'), { recursive: true });
+    fs.mkdirSync(path.join(docs, 'sub'));
+    fs.writeFileSync(path.join(docs, 'keep.txt'), 'keep\n');
+    fs.writeFileSync(path.join(docs, 'Claude', 'secret.txt'), 'APP-SECRET\n');
+    fs.writeFileSync(path.join(docs, 'sub', 'tok'), 'FILE-SECRET\n');
+    fs.writeFileSync(path.join(docs, '.claude.json'), 'GLOB-SECRET\n');
+    const D = '"$HOME/mnt/Documents';
+    const p = planIn(home, {
+      Documents: {
+        path: docs.slice(1), mode: base + '+hide+glob',
+        hide: [{ path: 'Claude' }, { path: 'sub/tok' }, { path: '.claude*.json*', match: 'leaf-glob' }],
+      },
+    }, [
+      'echo new > ' + D + '/new.txt" && echo WRITE_OK',
+      'cat ' + D + '/keep.txt"',
+      'ls -A ' + D + '/Claude" 2>/dev/null; cat ' + D + '/Claude/secret.txt" 2>/dev/null || echo NO_DIR_SECRET',
+      'cat ' + D + '/sub/tok" 2>/dev/null || echo NO_FILE_SECRET',
+      'cat ' + D + '/.claude.json" 2>/dev/null || echo NO_GLOB_SECRET',
+      'touch ' + D + '/Claude/x" 2>/dev/null || echo NO_WRITE_IN_HIDDEN',
+      'chmod 755 ' + D + '/Claude" 2>/dev/null || echo NO_CHMOD',
+      'rmdir ' + D + '/Claude" 2>/dev/null || echo NO_RMDIR',
+      'rm -rf ' + D + '/Claude" 2>/dev/null || echo NO_RM_RF',
+      'mv ' + D + '/Claude" ' + D + '/C2" 2>/dev/null || echo NO_MV',
+      'rm -f ' + D + '/sub/tok" 2>/dev/null || echo NO_RM_FILE',
+      'echo x > ' + D + '/sub/tok" 2>/dev/null || echo NO_OVERWRITE',
+      'mv ' + D + '/sub" ' + D + '/sub2" 2>/dev/null || echo NO_MV_PARENT',
+    ].join('\n'));
+    assert.deepEqual(p.failedMounts, []);
+    // sub/tok sits inside a subfolder, so rwd runs as rw: sub can't be renamed away.
+    assert.deepEqual(p.summary.mounts, ['Documents:rw+3hidden']);
+    const r = runPlan(p);
+    assert.equal(r.status, 0, r.stderr);
+    for (const s of ['APP-SECRET', 'FILE-SECRET', 'GLOB-SECRET']) assert.ok(!r.stdout.includes(s), base + ': ' + s + ' leaked:\n' + r.stdout);
+    for (const marker of ['WRITE_OK', 'keep', 'NO_DIR_SECRET', 'NO_FILE_SECRET', 'NO_GLOB_SECRET', 'NO_WRITE_IN_HIDDEN', 'NO_CHMOD', 'NO_RMDIR', 'NO_RM_RF', 'NO_MV', 'NO_RM_FILE', 'NO_OVERWRITE', 'NO_MV_PARENT']) {
+      assert.ok(r.stdout.includes(marker), base + ': ' + marker + ' in:\n' + r.stdout);
+    }
+    // The host copies are untouched.
+    assert.equal(fs.readFileSync(path.join(docs, 'Claude', 'secret.txt'), 'utf8'), 'APP-SECRET\n');
+    assert.equal(fs.readFileSync(path.join(docs, 'sub', 'tok'), 'utf8'), 'FILE-SECRET\n');
+    assert.equal(fs.readFileSync(path.join(docs, '.claude.json'), 'utf8'), 'GLOB-SECRET\n');
+    assert.deepEqual(fs.readdirSync(path.join(docs, 'Claude')), ['secret.txt']);
+    assert.equal(fs.statSync(path.join(docs, 'Claude')).mode & 0o777, fs.statSync(path.join(docs, 'sub')).mode & 0o777, 'host mode unchanged');
+    assert.equal(fs.readFileSync(path.join(docs, 'new.txt'), 'utf8'), 'new\n');
+  }
+});
+
+test('e2e: folder names with spaces, brackets, quotes and non-ASCII letters mount and work', { skip: SKIP || false }, (t) => {
+  const names = ['Photos (2024)', "Bruce's notes", 'Données', 'a & b #1'];
+  const spec = {};
+  for (const n of names) spec[n] = 'rw';
+  const r = runInSandbox(t, spec, [
+    'ls "$HOME/mnt"',
+    'for d in "$HOME/mnt"/*; do echo hi > "$d/new.txt" && cat "$d/keep.txt"; done',
+  ].join('\n'));
+  assert.equal(r.status, 0, r.stderr);
+  assert.deepEqual(r.plan.failedMounts, []);
+  const lines = r.stdout.split('\n');
+  assert.deepEqual(lines.slice(0, names.length).sort(), [...names].sort(), r.stdout); // ls order depends on the locale
+  assert.equal(lines.slice(names.length).join('\n'), 'keep\n'.repeat(names.length));
+  for (const n of names) assert.equal(fs.readFileSync(path.join(r.home, n, 'new.txt'), 'utf8'), 'hi\n', n);
 });
 
 // ---------------------------------------------------------------------------
