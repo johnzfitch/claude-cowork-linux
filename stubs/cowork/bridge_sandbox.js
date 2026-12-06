@@ -107,8 +107,10 @@
 //
 // Differences from the VM that remain: Landlock refuses a delete with
 // "Permission denied" (EACCES), not "Operation not permitted"; there is no
-// per-host egress allowlist (network is all or nothing); and the sandbox's
-// PID 1 is bwrap.
+// per-host egress allowlist (network is all or nothing); the sandbox's PID 1
+// is bwrap; and on Landlock ABI 1 (Linux 5.13 to 5.18) the kernel refuses any
+// rename or link across folders while the helper's ruleset is in force, in
+// rwd folders and scratch space too (REFER arrived with ABI 2).
 
 const fs = require('fs');
 const os = require('os');
@@ -206,6 +208,7 @@ const READ_ONLY_RELATIVE = [
 ];
 // Same, outside home: Homebrew on Linux (Bazzite's PATH includes its bin).
 const READ_ONLY_ABSOLUTE = ['/home/linuxbrew/.linuxbrew'];
+const OUTPUTS_ROOT_RELATIVE = '.config/Claude/remote-bash-outputs'; // see mountPolicy
 
 // bridge.json keys this module reads; anything else is logged and ignored.
 const BRIDGE_JSON_KEYS = ['network', 'readOnlyFiles', 'refuse'];
@@ -355,11 +358,21 @@ function within(child, parent) {
 }
 
 // A path as written, plus its real path when that differs (a symbolic link
-// somewhere on it). Missing paths have only the written form.
+// somewhere on it). For a path that doesn't exist yet, the real path of its
+// nearest existing folder plus the rest: with ~/.config -> ~/dotfiles/config,
+// a missing ~/.config/autostart is also ~/dotfiles/config/autostart, so it is
+// protected before anything creates it.
 function pathVariants(p, { realHome, passwdHome = realHome, fsops = realFsOps }) {
   const written = expectedRealPath(p, { realHome, passwdHome });
   let real = null;
-  try { real = fsops.realpath(written); } catch (_) { /* missing: as written */ }
+  const rest = [];
+  for (let cur = written; ;) {
+    try { real = path.join(fsops.realpath(cur), ...rest); break; } catch (_) { /* missing: try its parent */ }
+    const up = path.dirname(cur);
+    if (up === cur) break;
+    rest.unshift(path.basename(cur));
+    cur = up;
+  }
   return real && real !== written ? [written, real] : [written];
 }
 
@@ -390,9 +403,13 @@ function appCodeLocation({ moduleDir = __dirname, realHome, fsops = realFsOps })
 
 // The protected places for one call, as absolute paths: { realHome, never,
 // hide, refuse, readOnly, pathDirs }. `refuse` is the user's list from
-// bridge.json (absolute paths); `optionsDir` is bridge.json's folder;
+// bridge.json (absolute paths); `optionsDir` is bridge.json's folder and
+// `optionsFile` the file it really is when bridge.json is a symbolic link;
 // `appDir` is appCodeLocation()'s answer, hidden like a "refuse" entry.
-function buildProtection({ realHome, passwdHome = realHome, env = {}, fsops = realFsOps, refuse = [], optionsDir = null, appDir = null }) {
+function buildProtection({
+  realHome, passwdHome = realHome, env = {}, fsops = realFsOps,
+  refuse = [], optionsDir = null, optionsFile = null, appDir = null,
+}) {
   const ctx = { realHome, passwdHome, fsops };
   const xdg = [];
   for (const [prefix, key] of [['.config/', 'XDG_CONFIG_HOME'], ['.local/share/', 'XDG_DATA_HOME'], ['.local/state/', 'XDG_STATE_HOME']]) {
@@ -407,11 +424,12 @@ function buildProtection({ realHome, passwdHome = realHome, env = {}, fsops = re
   const pathDirs = (typeof env.PATH === 'string' ? env.PATH.split(':') : []).filter((p) => path.isAbsolute(p));
   return {
     realHome,
-    never: resolveAll([...NEVER_RELATIVE.flatMap(expand), ...(optionsDir ? [optionsDir] : [])]),
+    never: resolveAll([...NEVER_RELATIVE.flatMap(expand), ...[optionsDir, optionsFile].filter(Boolean)]),
     hide: resolveAll([...HIDE_RELATIVE.flatMap(expand), ...(appDir ? [appDir] : [])]),
     refuse: resolveAll(refuse),
     readOnly: resolveAll([...READ_ONLY_RELATIVE.flatMap(expand), ...READ_ONLY_ABSOLUTE]),
     pathDirs: resolveAll(pathDirs),
+    outputsRoots: resolveAll(expand(OUTPUTS_ROOT_RELATIVE)),
   };
 }
 
@@ -419,8 +437,8 @@ function buildProtection({ realHome, passwdHome = realHome, env = {}, fsops = re
 // (userData/remote-bash-outputs/<session>, mounted as "outputs"). They live
 // inside the protected app state; exactly one session folder below this root
 // may be mounted, never the root or anything else under ~/.config/Claude.
-// The user's "refuse" list still applies to it.
-const OUTPUTS_ROOT_RELATIVE = '.config/Claude/remote-bash-outputs';
+// Like the lists above it follows $XDG_CONFIG_HOME, as the app's own
+// folder does. The user's "refuse" list still applies to it.
 
 // What may happen to a folder at this real path: { refused: reason }, or
 // { readOnly: reason | null, hide: [paths relative to the folder] }.
@@ -428,7 +446,7 @@ function mountPolicy(realPath, prot) {
   const { realHome } = prot;
   if (realPath === '/' || realPath === realHome) return { refused: 'too broad' };
   if (realPath.split('/').filter(Boolean).length < 3) return { refused: 'too broad' };
-  if (path.dirname(realPath) === path.join(realHome, OUTPUTS_ROOT_RELATIVE)) {
+  if (prot.outputsRoots.includes(path.dirname(realPath))) {
     if (prot.refuse.some((p) => within(realPath, p))) return { refused: 'refused in bridge.json' };
     return { readOnly: null, hide: prot.refuse.filter((p) => within(p, realPath)).map((p) => path.relative(realPath, p)) };
   }
@@ -496,8 +514,12 @@ function resolveHidden(fd, hide, fsops, log, name) {
     const leaves = [];
     if (glob) {
       const re = globToRegExp(parts[parts.length - 1]);
+      // A folder that can't be listed may still hold a matching file that
+      // opens by name (an execute-only folder), so it is not "no matches".
       let names;
-      try { names = fsops.readdirIn(fd, parentParts.join('/')); } catch (_) { names = []; }
+      try { names = fsops.readdirIn(fd, parentParts.join('/')); } catch (e) {
+        return { refused: 'cannot list ' + (parentParts.join('/') || 'the folder') + ' to apply a hide pattern (' + (e && e.code ? e.code : 'error') + ')' };
+      }
       for (const n of names) if (re.test(n)) leaves.push(n);
     } else {
       leaves.push(parts[parts.length - 1]);
@@ -511,7 +533,15 @@ function resolveHidden(fd, hide, fsops, log, name) {
       if (out.size > MAX_HIDDEN) return { refused: 'more than ' + MAX_HIDDEN + ' hidden items' };
     }
   }
-  return { hidden: [...out.values()] };
+  return { hidden: dropCovered([...out.values()], (h) => h.rel) };
+}
+
+// Items to cover, minus those inside a folder that is covered too: its cover
+// is an empty read-only tmpfs, so there is nothing left in it to mount over
+// (bwrap would fail the whole command trying).
+function dropCovered(items, pathOf) {
+  const dirs = items.filter((h) => h.kind === 'dir').map((h) => pathOf(h) + '/');
+  return items.filter((h) => !dirs.some((d) => pathOf(h).startsWith(d)));
 }
 
 // The real path a sent path must have: itself, except that a passwd-home
@@ -645,7 +675,7 @@ function closeAll(fsops, fds) {
 }
 
 // $XDG_CONFIG_HOME/claude-cowork/bridge.json -> { network, readOnlyFiles,
-// refuse, optionsDir, source }. readOnlyFiles resolved to [{ hostPath,
+// refuse, optionsDir, optionsFile, source }. readOnlyFiles resolved to [{ hostPath,
 // homeRelative, fd }] (caller closes fd); an invalid one is dropped with a
 // log line, never widened. refuse: absolute paths. The file holds a safety
 // list, so a file that exists but can't be read or parsed, or a malformed
@@ -656,7 +686,7 @@ function loadBridgeOptions({ realHome, passwdHome = realHome, env = process.env,
   const file = path.join(base, 'claude-cowork', 'bridge.json');
   const shown = within(file, realHome) ? '~/' + path.relative(realHome, file) : file;
   const bad = (why) => new Error(shown + ' ' + why + '; fix or remove it');
-  const result = { network: false, readOnlyFiles: [], refuse: [], optionsDir: path.dirname(file), source: null };
+  const result = { network: false, readOnlyFiles: [], refuse: [], optionsDir: path.dirname(file), optionsFile: null, source: null };
   let raw;
   try { raw = fsops.readFile(file); } catch (e) {
     if (e && NEXT_CANDIDATE.has(e.code)) return result;
@@ -667,6 +697,9 @@ function loadBridgeOptions({ realHome, passwdHome = realHome, env = process.env,
   if (!cfg || typeof cfg !== 'object' || Array.isArray(cfg)) throw bad('must hold a JSON object');
   for (const k of Object.keys(cfg)) if (!BRIDGE_JSON_KEYS.includes(k)) log('bridge.json: unknown key "' + k + '" ignored');
   result.source = file;
+  // bridge.json may itself be a symbolic link (a dotfile manager's). The
+  // file it leads to is the one a chat must not be able to edit.
+  try { result.optionsFile = fsops.realpath(file); } catch (_) { throw bad('can\'t be resolved'); }
   result.network = cfg.network === true;
   if (cfg.refuse !== undefined) {
     if (!Array.isArray(cfg.refuse)) throw bad('has a "refuse" that is not a list');
@@ -769,6 +802,24 @@ function resolverDir(fsops = realFsOps) {
   return null;
 }
 
+// "refuse" entries that sit inside what every sandbox shows (/usr, /etc, the
+// real top-level folders, the resolver's folder with the network on) ->
+// [{ path, kind: 'dir' | 'file' }] to cover there. An entry that is one of
+// those folders, or holds one, can't be honoured: that throws.
+function systemCovers(refuse, shown, fsops = realFsOps) {
+  const out = new Map();
+  for (const p of refuse) {
+    const needed = shown.find((base) => within(base, p));
+    if (needed) throw new Error('bridge.json refuses ' + p + ', but the sandbox can\'t run without ' + needed + '; remove that entry');
+    if (!shown.some((base) => within(p, base))) continue;
+    let st;
+    try { st = fsops.lstat(p); } catch (_) { continue; } // nothing there to see
+    if (st.isSymbolicLink()) continue; // the path it leads to is in the list too
+    out.set(p, { path: p, kind: st.isDirectory() ? 'dir' : 'file' });
+  }
+  return dropCovered([...out.values()], (h) => h.path);
+}
+
 // ---------------------------------------------------------------------------
 // The plan (pure given its inputs)
 // ---------------------------------------------------------------------------
@@ -776,7 +827,7 @@ function resolverDir(fsops = realFsOps) {
 // to bwrap as fds 3, 4, ... (plan.passFds, in that order) and binds by fd.
 function buildBridgeSandbox({
   processName, script, mounts, options, appEnv,
-  user, lang, python, roots, resolver, scopeAbstractUnix = false,
+  user, lang, python, roots, resolver, scopeAbstractUnix = false, systemHidden = [],
 }) {
   const home = '/sessions/' + processName;
   const passFds = [];
@@ -804,6 +855,11 @@ function buildBridgeSandbox({
     '--dir', '/var', '--size', String(VAR_TMP_SIZE), '--tmpfs', '/var/tmp',
     '--dir', '/run');
   if (options.network && resolver) args.push('--ro-bind', resolver, resolver);
+  const cover = (at, kind) => (kind === 'dir'
+    ? ['--perms', '0000', '--size', String(HIDE_SIZE), '--tmpfs', at, '--remount-ro', at]
+    : ['--ro-bind', '/dev/null', at]);
+  // The user's "refuse" entries inside the folders bound above.
+  for (const h of systemHidden) args.push(...cover(h.path, h.kind));
 
   args.push('--size', String(HOME_SIZE), '--tmpfs', '/sessions', '--dir', home);
   args.push('--dir', BRIDGE_MOUNT_ROOT, '--symlink', BRIDGE_MOUNT_ROOT, home + '/mnt');
@@ -815,9 +871,7 @@ function buildBridgeSandbox({
     // Items the app hides inside this folder: covered by mounts, so they
     // can't be read, written, removed or renamed from inside the sandbox.
     for (const h of m.hidden || []) {
-      const at = dest + '/' + h.rel;
-      if (h.kind === 'dir') args.push('--perms', '0000', '--size', String(HIDE_SIZE), '--tmpfs', at, '--remount-ro', at);
-      else args.push('--ro-bind', '/dev/null', at);
+      args.push(...cover(dest + '/' + h.rel, h.kind));
     }
     if (m.mode === 'rwd') full.push(dest);
     else if (m.mode === 'rw') noDelete.push(dest);
@@ -975,7 +1029,8 @@ function planBridgeSpawn({
     const options = loadBridgeOptions({ realHome, passwdHome: homedir, env, fsops, log });
     for (const f of options.readOnlyFiles) opened.push(f.fd);
     const protection = buildProtection({
-      realHome, passwdHome: homedir, env, fsops, refuse: options.refuse, optionsDir: options.optionsDir,
+      realHome, passwdHome: homedir, env, fsops, refuse: options.refuse,
+      optionsDir: options.optionsDir, optionsFile: options.optionsFile,
       appDir: appCodeLocation({ moduleDir, realHome, fsops }),
     });
     const { mounts, failed } = resolveBridgeMounts(additionalMounts, { realHome, passwdHome: homedir, fsops, log, protection });
@@ -997,10 +1052,13 @@ function planBridgeSpawn({
     }
     let user = 'user';
     try { user = os.userInfo().username || user; } catch (_) { /* keep default */ }
+    const roots = rootEntries(fsops);
+    const resolver = resolverDir(fsops);
+    const shown = ['/usr', '/etc', ...roots.filter((r) => r.kind === 'ro').map((r) => r.path), ...(options.network && resolver ? [resolver] : [])];
     const plan = buildBridgeSandbox({
       processName, script, mounts, options, appEnv,
       user, lang: env.LANG, python, scopeAbstractUnix,
-      roots: rootEntries(fsops), resolver: resolverDir(fsops),
+      roots, resolver, systemHidden: systemCovers(protection.refuse, shown, fsops),
     });
     plan.failedMounts = failed;
     plan.optionsSource = options.source;
@@ -1031,12 +1089,14 @@ module.exports = {
   buildBridgeSandbox,
   appCodeLocation,
   buildProtection,
+  systemCovers,
   classifyBridgeSpawn,
   expectedRealPath,
   isBridgeProcessName,
   loadBridgeOptions,
   mountPolicy,
   parseMountMode,
+  pathVariants,
   planBridgeSpawn,
   probeBridgeSandbox,
   probeLandlockAbi,

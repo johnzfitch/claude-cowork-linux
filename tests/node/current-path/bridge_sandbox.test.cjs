@@ -60,7 +60,7 @@ function fakeFs({ dirs = [], files = {}, links = {} } = {}) {
     stat: (p) => statOf(resolve(p)),
     lstat: (p) => (links[p] ? { isSymbolicLink: () => true, isDirectory: () => false } : statOf(p)),
     readlink: (p) => links[p],
-    readFile: (p) => { if (!has(p)) { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; } return files[p]; },
+    readFile: (p) => { const r = resolve(p); if (!has(r)) { const e = new Error('ENOENT'); e.code = 'ENOENT'; throw e; } return files[r]; },
     exists: (p) => d.has(p) || has(p),
     // Like the real one: links in all but the last component are followed,
     // a final link is opened as itself, `real` is the resolved path.
@@ -380,6 +380,95 @@ test('planBridgeSpawn: a custom install folder is refused, and hidden inside a f
   assert.deepEqual(p.summary.mounts, ['apps:rwd+1hidden', 'other:rwd', 'proj:rwd']);
   p.release();
   assert.deepEqual(fsops.openFds(), []);
+});
+
+test('resolveBridgeMounts: a hide pattern in a folder that can\'t be listed refuses the folder', () => {
+  const fsops = fakeFs({ dirs: [HOME + '/top'], files: { [HOME + '/top/.claude.json']: '' } });
+  fsops.readdirIn = () => { const e = new Error('EACCES'); e.code = 'EACCES'; throw e; };
+  const logs = [];
+  const { mounts, failed } = bs.resolveBridgeMounts({
+    top: { path: 'var/home/u/top', mode: 'rw+hide+glob', hide: [{ path: '.claude*.json*', match: 'leaf-glob' }] },
+  }, { realHome: HOME, fsops, log: (m) => logs.push(m) });
+  assert.deepEqual(mounts, []);
+  assert.deepEqual(failed, ['top']);
+  assert.match(logs.join('\n'), /cannot list the folder to apply a hide pattern \(EACCES\)/);
+  assert.deepEqual(fsops.openFds(), []);
+});
+
+test('resolveBridgeMounts: an item inside a hidden folder gets no cover of its own', () => {
+  const fsops = fakeFs({ dirs: [HOME + '/dev', HOME + '/dev/private', HOME + '/dev/private2'], files: { [HOME + '/dev/private/token']: '', [HOME + '/dev/private2/token']: '' } });
+  const { mounts } = bs.resolveBridgeMounts({
+    dev: { path: 'var/home/u/dev', mode: 'rwd+hide', hide: [{ path: 'private/token' }, { path: 'private' }, { path: 'private2/token' }] },
+  }, { realHome: HOME, fsops });
+  assert.deepEqual(mounts[0].hidden, [{ rel: 'private', kind: 'dir' }, { rel: 'private2/token', kind: 'file' }], 'private2 is not hidden, only its token');
+});
+
+test('pathVariants / mountPolicy: a protected place that doesn\'t exist yet is protected at its real path too', () => {
+  // ~/.config -> ~/dotfiles/config, the app's own state under another XDG_CONFIG_HOME, nothing created yet.
+  const fsops = fakeFs({ dirs: [HOME, HOME + '/dotfiles', HOME + '/dotfiles/config', HOME + '/proj'], links: { [HOME + '/.config']: HOME + '/dotfiles/config' } });
+  const ctx = { realHome: HOME, fsops };
+  assert.deepEqual(bs.pathVariants(HOME + '/.config/autostart/x.desktop', ctx), [HOME + '/.config/autostart/x.desktop', HOME + '/dotfiles/config/autostart/x.desktop']);
+  assert.deepEqual(bs.pathVariants(HOME + '/proj/new/file', ctx), [HOME + '/proj/new/file']);
+  assert.deepEqual(bs.pathVariants('/nowhere/at/all', ctx), ['/nowhere/at/all']);
+  const prot = bs.buildProtection({ realHome: HOME, fsops, env: { XDG_CONFIG_HOME: HOME + '/xdg' } });
+  assert.equal(bs.mountPolicy(HOME + '/dotfiles/config', prot).refused, 'contains a protected location');
+  assert.equal(bs.mountPolicy(HOME + '/dotfiles', prot).refused, 'contains a protected location');
+  assert.equal(bs.mountPolicy(HOME + '/dotfiles/config/autostart', prot).readOnly, 'a file written there could run later as you');
+  assert.deepEqual(bs.mountPolicy(HOME + '/proj', prot), { readOnly: null, hide: [] });
+});
+
+test('mountPolicy: the per-chat scratch folder follows XDG_CONFIG_HOME', () => {
+  const fsops = fakeFs({ dirs: [HOME] });
+  const prot = bs.buildProtection({ realHome: HOME, fsops, env: { XDG_CONFIG_HOME: HOME + '/cfg' } });
+  assert.deepEqual(bs.mountPolicy(HOME + '/cfg/Claude/remote-bash-outputs/rcw-abc', prot), { readOnly: null, hide: [] });
+  assert.equal(bs.mountPolicy(HOME + '/cfg/Claude/remote-bash-outputs', prot).refused, 'inside a protected location');
+  assert.equal(bs.mountPolicy(HOME + '/cfg/Claude/logs', prot).refused, 'inside a protected location');
+});
+
+test('planBridgeSpawn: a bridge.json that is a symbolic link protects the file it leads to', () => {
+  const cfg = HOME + '/.config/claude-cowork/bridge.json';
+  const fsops = fakeFs({
+    dirs: [HOME, HOME + '/.config/claude-cowork', HOME + '/project', HOME + '/project/sub', HOME + '/other'],
+    files: { [HOME + '/project/bridge.json']: '{"network": false}', '/usr/bin/python3': '' },
+    links: { [cfg]: HOME + '/project/bridge.json' },
+  });
+  assert.equal(bs.loadBridgeOptions({ realHome: HOME, env: {}, fsops }).optionsFile, HOME + '/project/bridge.json');
+  const p = bs.planBridgeSpawn({
+    processName: 'rcw-abc', script: 'x', homedir: HOME, env: {}, sandboxProbe: ok, fsops, moduleDir: '/nowhere/app.asar/cowork',
+    additionalMounts: {
+      project: { path: 'var/home/u/project', mode: 'rwd' },
+      sub: { path: 'var/home/u/project/sub', mode: 'rwd' },
+      other: { path: 'var/home/u/other', mode: 'rwd' },
+    },
+  });
+  assert.deepEqual(p.failedMounts, ['project']);
+  assert.deepEqual(p.summary.mounts, ['sub:rwd', 'other:rwd']);
+  p.release();
+  assert.deepEqual(fsops.openFds(), []);
+});
+
+test('planBridgeSpawn: "refuse" entries inside /usr and /etc are covered there; one the sandbox needs refuses the call', () => {
+  const cfg = HOME + '/.config/claude-cowork/bridge.json';
+  const mk = (refuse) => fakeFs({
+    dirs: [HOME, '/usr', '/usr/local', '/usr/local/guard', '/etc'],
+    files: { [cfg]: JSON.stringify({ refuse }), '/usr/bin/python3': '', '/etc/hosts': '', '/usr/local/guard/hook.sh': '' },
+    links: { '/etc/alias': '/etc/hosts' },
+  });
+  const base = { processName: 'rcw-abc', script: 'x', homedir: HOME, env: {}, sandboxProbe: ok, moduleDir: '/nowhere/app.asar/cowork', additionalMounts: {} };
+  const fsops = mk(['/etc/hosts', '/usr/local/guard', '/usr/local/guard/hook.sh', '/etc/alias', '/etc/missing', '/opt/elsewhere']);
+  const p = bs.planBridgeSpawn({ ...base, fsops });
+  const a = p.args.slice(p.args.indexOf('bwrap'));
+  const at = (...seq) => a.findIndex((_, i) => seq.every((v, j) => a[i + j] === v));
+  assert.ok(at('--ro-bind', '/dev/null', '/etc/hosts') > at('--ro-bind', '/etc', '/etc'), 'file covered after /etc is bound');
+  assert.ok(at('--tmpfs', '/usr/local/guard', '--remount-ro', '/usr/local/guard') > at('--ro-bind', '/usr', '/usr'), 'folder covered after /usr is bound');
+  assert.equal(at('--ro-bind', '/dev/null', '/usr/local/guard/hook.sh'), -1, 'nothing mounted inside a covered folder');
+  assert.equal(a.filter((v) => v === '/dev/null').length, 1, 'the link, the missing path and the path outside are not covered');
+  p.release();
+  for (const needed of ['/usr', '/etc', '/']) {
+    const f = mk([needed]);
+    assert.throws(() => bs.planBridgeSpawn({ ...base, fsops: f }), /can't run without/, needed);
+    assert.deepEqual(f.openFds(), []);
+  }
 });
 
 test('resolveBridgeMounts: traversal, bad names and missing folders fail without widening', () => {
@@ -1120,6 +1209,37 @@ test('e2e: run-later and PATH folders come up read-only; a refused folder inside
   assert.equal(fs.existsSync(path.join(home, 'bin', 'ls')), false);
   assert.equal(fs.existsSync(path.join(home, 'tools', 'bin', 'ls')), false);
   assert.equal(fs.readFileSync(path.join(home, 'dev', 'claude-warden', 'hook.sh'), 'utf8'), 'WARDEN-HOOK\n');
+});
+
+test('e2e: "refuse" covers a system file and overlapping entries; a linked bridge.json and a linked ~/.config can\'t be reached', { skip: SKIP || false }, (t) => {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'bridge-refuse-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const home = makeHome(root);
+  for (const d of ['dev/private', 'dotfiles/config', 'dotfiles/cowork', 'xdg/claude-cowork']) fs.mkdirSync(path.join(home, d), { recursive: true });
+  fs.writeFileSync(path.join(home, 'dev', 'private', 'token'), 'SECRET-VALUE\n');
+  fs.writeFileSync(path.join(home, 'dev', 'ok'), 'OK\n');
+  fs.symlinkSync(path.join(home, 'dotfiles', 'config'), path.join(home, '.config'));
+  const systemFile = ['/etc/hostname', '/etc/os-release', '/etc/passwd'].find((f) => fs.existsSync(f) && !fs.lstatSync(f).isSymbolicLink());
+  const options = JSON.stringify({ refuse: ['~/dev/private', '~/dev/private/token', systemFile] });
+  fs.writeFileSync(path.join(home, 'dotfiles', 'cowork', 'bridge.json'), options);
+  fs.symlinkSync(path.join(home, 'dotfiles', 'cowork', 'bridge.json'), path.join(home, 'xdg', 'claude-cowork', 'bridge.json'));
+  const p = planIn(home, {
+    dev: { path: path.join(home, 'dev').slice(1), mode: 'rw' },
+    config: { path: path.join(home, 'dotfiles', 'config').slice(1), mode: 'rwd' },
+    cowork: { path: path.join(home, 'dotfiles', 'cowork').slice(1), mode: 'rwd' },
+  }, [
+    'cat "$HOME/mnt/dev/ok"',
+    'cat "$HOME/mnt/dev/private/token" 2>/dev/null || echo NO_TOKEN',
+    'test -s ' + systemFile + ' && cat ' + systemFile + ' >/dev/null 2>&1 && echo SYSTEM_FILE_READ || echo NO_SYSTEM_FILE',
+    'ls "$HOME/mnt"',
+  ].join('\n'), { env: { XDG_CONFIG_HOME: path.join(home, 'xdg'), PATH: '/usr/bin' } });
+  assert.deepEqual(p.failedMounts.sort(), ['config', 'cowork']);
+  assert.deepEqual(p.summary.mounts, ['dev:rw+1hidden']);
+  const r = runPlan(p);
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!r.stdout.includes('SECRET-VALUE') && !r.stdout.includes('SYSTEM_FILE_READ'), r.stdout);
+  for (const marker of ['OK', 'NO_TOKEN', 'NO_SYSTEM_FILE', 'dev\n']) assert.ok(r.stdout.includes(marker), marker + ' in:\n' + r.stdout);
+  assert.equal(fs.readFileSync(path.join(home, 'dotfiles', 'cowork', 'bridge.json'), 'utf8'), options);
 });
 
 test('e2e: folder names with spaces, brackets, quotes and non-ASCII letters mount and work', { skip: SKIP || false }, (t) => {

@@ -76,8 +76,14 @@ make_build() { # <dir> <chunk text>
 
 export HOME="$FAKE_HOME"
 export PATH="$FAKE_BIN:$PATH"
+# install.sh honours an exported CLAUDE_INSTALL_DIR; section 3 writes fixture
+# files into $INSTALL_DIR, which must be the one under the fake home.
+unset CLAUDE_INSTALL_DIR
 # shellcheck source=../install.sh
 source "$REPO_ROOT/install.sh"
+# The doctor looks for bwrap where the app does (/usr/bin:/bin), not on PATH.
+REAL_BRIDGE_SANDBOX_PATH="$BRIDGE_SANDBOX_PATH"
+BRIDGE_SANDBOX_PATH="$FAKE_BIN:/usr/bin:/bin"
 set +e   # install.sh turns on -e; assertions below must not abort the harness
 trap 'cleanup; rm -rf "$TMP"' EXIT   # install.sh replaced our EXIT trap
 
@@ -127,9 +133,17 @@ assert_has "$out" "Unknown option --ro-bind-fd" "a failing probe reports bwrap's
 assert_has "$out" "0.10.0" "and the version it needs"
 
 NOBWRAP_BIN="$TMP/nobwrap"; mkdir -p "$NOBWRAP_BIN"
-ln -s "$(command -v grep)" "$NOBWRAP_BIN/grep"
-out=$(PATH="$NOBWRAP_BIN" bridge_sandbox_problems "$LSM_ON" "$FAKE_BIN/fake-python")
-assert_eq "$out" "bubblewrap (bwrap) is not installed" "no bwrap: says so"
+out=$(BRIDGE_SANDBOX_PATH="$NOBWRAP_BIN" bridge_sandbox_problems "$LSM_ON" "$FAKE_BIN/fake-python")
+assert_eq "$out" "bubblewrap (bwrap) is not installed in $NOBWRAP_BIN" "no bwrap: says so"
+# A bwrap on the caller's PATH alone (the fake one is) is not one the app finds.
+out=$(BRIDGE_SANDBOX_PATH="$NOBWRAP_BIN" PATH="$FAKE_BIN:$PATH" bridge_sandbox_problems "$LSM_ON" "$FAKE_BIN/fake-python")
+assert_has "$out" "bubblewrap (bwrap) is not installed" "bwrap only on the caller's PATH: not counted"
+assert_eq "$REAL_BRIDGE_SANDBOX_PATH" "/usr/bin:/bin" "the doctor searches /usr/bin:/bin"
+if grep -q "env: { PATH: '$REAL_BRIDGE_SANDBOX_PATH' }" "$REPO_ROOT/stubs/cowork/bridge_sandbox.js"; then
+    pass "bridge_sandbox.js starts bwrap with the same PATH"
+else
+    fail "bridge_sandbox.js no longer starts bwrap with PATH=$REAL_BRIDGE_SANDBOX_PATH: update BRIDGE_SANDBOX_PATH in install.sh"
+fi
 
 out=$(bridge_sandbox_problems "$LSM_ON" "$TMP/no/python3")
 assert_has "$out" "$TMP/no/python3 is missing" "missing python3 is reported"

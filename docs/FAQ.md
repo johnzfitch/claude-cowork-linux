@@ -432,11 +432,13 @@ If the file exists but can't be read, isn't valid JSON, or has a malformed `"ref
 
 - `"network": true` shares this computer's network with the sandbox. That is more than the internet: it reaches your LAN (a NAS, a router's admin page, printers) and every service listening on localhost, such as a local AI server or a TTS service on `127.0.0.1:3000`. There is no per-host allowlist, so any linked chat with a folder connected can send that folder's contents anywhere. On kernels with Landlock ABI 6 (check with the doctor) the sandbox can't connect to abstract Unix sockets opened outside it, such as an X11 or D-Bus abstract socket; on older kernels it can, and the trace log says so.
 - `"readOnlyFiles"` makes single files available read-only at the same place under the sandbox `$HOME`, for tools that need a credential file. They must be real files under your home, not symbolic links.
-- `"refuse"` lists folders (or files) a chat may never see, as `~/...` or absolute paths: your own guard scripts, a private repository. Connecting one, or a folder inside one, is refused; a connected folder that contains one gets it hidden. It wins over `"readOnlyFiles"`.
+- `"refuse"` lists folders (or files) a chat may never see, as `~/...` or absolute paths: your own guard scripts, a private repository. Connecting one, or a folder inside one, is refused; a connected folder that contains one gets it hidden. It wins over `"readOnlyFiles"`, and it also covers entries inside the system folders every sandbox shows (`/usr`, `/etc`). An entry the sandbox can't run without, such as `/usr` itself, refuses every call until you remove it.
+
+`bridge.json` may be a symbolic link, as a dotfile manager makes. The folder that holds the real file can't be connected then, so a chat can't edit its own opt-ins.
 
 Files a chat writes into a connected folder are not sandboxed when **you** run them later: `package.json` scripts, a `Makefile`, `.git/hooks` (when the repository is inside the folder), `.envrc`, editor task files, shell scripts. The same is true on the official app. Read what changed before you run it.
 
-Requirements: bubblewrap 0.10.0 or newer with unprivileged user namespaces, Landlock (Linux 5.13 or newer, active in `/sys/kernel/security/lsm`) and `/usr/bin/python3`, which applies the delete guard.
+Requirements: bubblewrap 0.10.0 or newer in `/usr/bin` or `/bin` with unprivileged user namespaces, Landlock (Linux 5.13 or newer, active in `/sys/kernel/security/lsm`) and `/usr/bin/python3`, which applies the delete guard. On Linux 5.13 to 5.18 (Landlock ABI 1, the stock kernel of Ubuntu 22.04) the kernel refuses to move or hard-link a file from one folder to another while the delete guard is on, that is, whenever a read-write (no delete) folder is connected. `mv` falls back to copying; a tool that needs a real rename across folders fails there.
 
 ```bash
 claude-desktop --doctor | grep -E 'device_bash|Automount'

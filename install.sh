@@ -1350,6 +1350,11 @@ bridge_bwrap_probe() {
         -- /usr/bin/true 3</
 }
 
+# Where the app looks for bwrap, whatever PATH it or this script was started
+# with (bridge_sandbox.js starts it with PATH=/usr/bin:/bin). A bwrap only in
+# /usr/local/bin or ~/.local/bin is not found there.
+BRIDGE_SANDBOX_PATH="/usr/bin:/bin"
+
 # Why device_bash (commands from a linked claude.ai chat) can't run in its
 # sandbox here, one reason per line; prints nothing when it can. The app
 # refuses those commands rather than run them unsandboxed.
@@ -1358,11 +1363,11 @@ bridge_bwrap_probe() {
 bridge_sandbox_problems() {
     local lsm_file="${1:-/sys/kernel/security/lsm}"
     local python="${2:-/usr/bin/python3}"
-    if ! command_exists bwrap; then
-        echo "bubblewrap (bwrap) is not installed"
+    if ! PATH="$BRIDGE_SANDBOX_PATH" command -v bwrap >/dev/null 2>&1; then
+        echo "bubblewrap (bwrap) is not installed in ${BRIDGE_SANDBOX_PATH//:/ or }"
     else
         local err rc=0
-        err=$(bridge_bwrap_probe 2>&1 >/dev/null) || rc=$?
+        err=$(PATH="$BRIDGE_SANDBOX_PATH" bridge_bwrap_probe 2>&1 >/dev/null) || rc=$?
         if [[ $rc -ne 0 ]]; then
             err="${err%%$'\n'*}"
             echo "the bubblewrap probe failed (needs bubblewrap 0.10.0+ and unprivileged user namespaces): ${err:-exit $rc}"
