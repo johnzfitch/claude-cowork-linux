@@ -189,7 +189,7 @@ This pulls the latest scripts and stubs into the install directory, then re-fetc
 │  ├── AuthRequest → system browser (xdg-open), origin-checked     │
 │  └── safe_fs.js → openRootDir / *Beneath containment             │
 ├──────────────────────────────────────────────────────────────────┤
-│  stubs/cowork/  orchestration layer (29 modules)                 │
+│  stubs/cowork/  orchestration layer (31 modules)                 │
 │  ├── sessions & processes   ├── IPC                              │
 │  ├── paths & files          └── security policy                  │
 ├──────────────────────────────────────────────────────────────────┤
@@ -546,7 +546,7 @@ Trace lines look like:
 - **Private directories.** Session and log directories are mode `700`; `/sessions` is a symlink, never a world-writable directory.
 - **Loopback-only debugging.** `--inspect` and `--perf` bind to `127.0.0.1`.
 - **Session sandbox (opt-in, experimental).** `CLAUDE_COWORK_SANDBOX=1` runs each Cowork session under bubblewrap: read-only filesystem except the session's own folders, credential stores and Desktop state hidden, private PID/IPC namespaces. It fails closed if bubblewrap can't run. See the [FAQ][faq] entry for what is and isn't exposed.
-- **Linked-chat shells (always on).** `device_bash` from a claude.ai chat linked to this computer runs in its own bubblewrap sandbox: only the connected folders at `$HOME/mnt/<name>`, no home directory, session bus or network (unless opted in), and Landlock blocks deletes in a folder until you grant delete permission. See the [FAQ][faq].
+- **Linked-chat shell sandbox (always on).** Commands a linked claude.ai chat runs with `device_bash` get bubblewrap from an empty root: only the connected folders (bound by checked file descriptor, symlinked paths refused), no network unless you opt in, capped in-memory space, and Landlock blocking deletes until you grant delete permission. It refuses to run rather than fall back. See the [FAQ][faq] entry, including what the network opt-in reaches.
 
 How credentials move through the app is audited in [OAUTH-COMPLIANCE.md][oauth]. To report a vulnerability, see [SECURITY.md](SECURITY.md).
 
