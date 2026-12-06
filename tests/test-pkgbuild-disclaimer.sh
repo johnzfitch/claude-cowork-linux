@@ -263,6 +263,14 @@ for main in '.vite/build/index.pre.js' './.vite/build/index.pre.js' \
     fi
 done
 
+# Whitespace around the colon is the packer's choice, not ours.
+printf '{\n\t"main"\t:\t".vite/build/launcher.js"\n}\n' > "$TMP/package.json"
+if repoint_main "$TMP/package.json" >/dev/null 2>&1 && grep -q '"main": "trampoline.js"' "$TMP/package.json"; then
+    pass "a tab-separated main is repointed"
+else
+    fail "a tab-separated main was not repointed"
+fi
+
 echo '{"main": ".vite/build/boot.js"}' > "$TMP/package.json"
 if repoint_main "$TMP/package.json" >/dev/null 2>&1; then
     fail "an unknown entry point let the build continue (the app would exit at startup)"
@@ -285,22 +293,41 @@ INSTALL_FN="$TMP/install-res.sh"
 # shellcheck source=/dev/null
 source "$INSTALL_FN"
 
+# errexit is ignored inside an `if` condition, even in a subshell, so each run
+# is a plain command and its status is tested afterwards. That is what makes a
+# failing install in the middle of the block (the #209 abort) visible.
+run_install_resources() {
+    rm -rf "$pkgdir"
+    ( set -e; install_resources ) >/dev/null 2>&1
+}
+
 srcdir="$TMP/src" pkgdir="$TMP/pkg"
 mkdir -p "$srcdir/linux-app-extracted/resources/i18n"
-if (set -e; install_resources) 2>/dev/null && [[ -d "$pkgdir/usr/lib/claude-cowork/resources/i18n" ]]; then
-    pass "package() copes with a bundle that ships no resources/*.json"
-else
-    fail "package() aborts when resources/ holds no *.json"
-fi
-echo '{}' > "$srcdir/linux-app-extracted/resources/en-US.json"
 echo '{}' > "$srcdir/linux-app-extracted/resources/i18n/en-US.json"
-rm -rf "$pkgdir"
-if (set -e; install_resources) 2>/dev/null \
-    && [[ -f "$pkgdir/usr/lib/claude-cowork/resources/en-US.json" \
-       && -f "$pkgdir/usr/lib/claude-cowork/resources/i18n/en-US.json" ]]; then
+run_install_resources; rc=$?
+if [[ $rc -eq 0 && -f "$pkgdir/usr/lib/claude-cowork/resources/i18n/en-US.json" ]]; then
+    pass "package() copes with a bundle that ships no top-level resources/*.json"
+else
+    fail "package() aborts (rc=$rc) when resources/ holds no top-level *.json"
+fi
+
+echo '{}' > "$srcdir/linux-app-extracted/resources/en-US.json"
+run_install_resources; rc=$?
+if [[ $rc -eq 0 \
+   && -f "$pkgdir/usr/lib/claude-cowork/resources/en-US.json" \
+   && -f "$pkgdir/usr/lib/claude-cowork/resources/i18n/en-US.json" ]]; then
     pass "package() still installs the i18n JSONs older bundles ship"
 else
-    fail "package() no longer installs resources/*.json when present"
+    fail "package() no longer installs resources/*.json when present (rc=$rc)"
+fi
+
+rm -f "$srcdir/linux-app-extracted/resources/en-US.json" \
+      "$srcdir/linux-app-extracted/resources/i18n/en-US.json"
+run_install_resources; rc=$?
+if [[ $rc -ne 0 ]]; then
+    pass "package() fails when the bundle has no i18n JSON at all"
+else
+    fail "package() built a package with an empty resources/i18n"
 fi
 unset srcdir pkgdir
 

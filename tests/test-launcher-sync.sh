@@ -170,6 +170,16 @@ else
         fi
     done
 
+    # Whitespace around the colon is the packer's choice, not ours.
+    build_fixture
+    printf '{\n\t"main"\t:\t".vite/build/launcher.js"\n}\n' > "$TREE/linux-app-extracted/package.json"
+    run_launch >/dev/null
+    if grep -q '"main": "frame-fix-entry.js"' "$TREE/linux-app-extracted/package.json"; then
+        pass "a tab-separated main is repointed"
+    else
+        fail "a tab-separated main was not repointed: $(cat "$TREE/linux-app-extracted/package.json")"
+    fi
+
     # Once repointed, later launches must not warn about their own rewrite.
     build_fixture
     run_launch >/dev/null

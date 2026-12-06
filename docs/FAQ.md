@@ -225,7 +225,7 @@ LIBGL_ALWAYS_SOFTWARE=1 claude-desktop
 claude-desktop --ozone-platform=x11
 ```
 
-If `startup.log` contains `WARN: package.json still points at index.pre.js but not in the shape this patch rewrites`, the cause is different. The bundle layout changed, and the entry point was never pointed at the Linux frame fix, which also leaves a renderer that never loads. Check [COMPAT.md](../COMPAT.md) for your asar version and open an issue if it isn't listed.
+If `startup.log` contains `WARN: package.json names an entry point this patch does not know`, the cause is different. The bundle layout changed, and the entry point was never pointed at the Linux frame fix, so the app exits at startup or shows a renderer that never loads. The AUR build stops on the same condition with `ERROR: could not repoint package.json "main" at trampoline.js`. Check [COMPAT.md](../COMPAT.md) for your asar version and open an issue if it isn't listed.
 
 </details>
 

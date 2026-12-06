@@ -174,12 +174,13 @@ JSEOF
     # nothing Linux needs. Missing it left frame-fix-wrapper.js unloaded and
     # the app died on systemPreferences.setUserDefault at startup -- fail the
     # build instead of shipping that.
-    if grep -Eq '"main": *"(\./)?\.vite/build/(index\.pre|launcher)\.js"' "$_pkgjson"; then
-        sed -E -i 's#"main": *"(\./)?\.vite/build/(index\.pre|launcher)\.js"#"main": "trampoline.js"#' "$_pkgjson"
+    local _entry_re='"main"[[:space:]]*:[[:space:]]*"(\./)?\.vite/build/(index\.pre|launcher)\.js"'
+    if grep -Eq "$_entry_re" "$_pkgjson"; then
+        sed -E -i "s#${_entry_re}#\"main\": \"trampoline.js\"#" "$_pkgjson"
     fi
     if ! grep -q '"main": "trampoline.js"' "$_pkgjson"; then
         echo "ERROR: could not repoint package.json \"main\" at trampoline.js." >&2
-        echo "       It names: $(grep -o '"main": *"[^"]*"' "$_pkgjson")" >&2
+        echo "       It names: $(grep -Eo '"main"[[:space:]]*:[[:space:]]*"[^"]*"' "$_pkgjson")" >&2
         echo "       Without it the Linux frame/systemPreferences shims never load" >&2
         echo "       and the app exits at startup. The bundle layout has changed." >&2
         return 1
@@ -321,7 +322,10 @@ package() {
     # Resources in our namespace (avoid /usr/lib/electronNN/, foreign-owned).
     # i18n in BOTH root and i18n/ -- bundle reads from both paths.
     # Newer builds (18.x) ship no top-level *.json -- their i18n lives inside
-    # the asar -- so an unguarded glob aborted package() there (#209).
+    # the asar, which build() extracted into this same resources/i18n -- so an
+    # unguarded glob over resources/*.json aborted package() there (#209).
+    # A tree with no i18n JSON anywhere is still an error: the app would hit
+    # ENOENT on its locale file at startup.
     install -d "${pkgdir}/usr/lib/claude-cowork/resources/i18n"
     local _json
     for _json in "${srcdir}/linux-app-extracted/resources/"*.json; do
@@ -332,6 +336,11 @@ package() {
         [ -f "$_json" ] || continue
         install -m644 "$_json" "${pkgdir}/usr/lib/claude-cowork/resources/i18n/"
     done
+    if ! ls "${pkgdir}/usr/lib/claude-cowork/resources/i18n/"*.json >/dev/null 2>&1; then
+        echo "ERROR: no i18n JSON found in the extracted bundle's resources/ or resources/i18n/." >&2
+        echo "       The app reads its locale file at startup and would fail without one." >&2
+        return 1
+    fi
     install -m755 "${srcdir}/linux-app-extracted/cowork/cowork-plugin-shim.sh" \
         "${pkgdir}/usr/lib/claude-cowork/resources/cowork-plugin-shim.sh"
 

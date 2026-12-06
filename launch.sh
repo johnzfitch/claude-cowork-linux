@@ -170,15 +170,16 @@ fi
 # Linux nothing. Not rewriting it left frame-fix-wrapper.js unloaded and the
 # app died at startup on systemPreferences.setUserDefault.
 PKG_JSON="linux-app-extracted/package.json"
-ENTRY_RE='"main": *"(\./)?\.vite/build/(index\.pre|launcher)\.js"'
+ENTRY_RE='"main"[[:space:]]*:[[:space:]]*"(\./)?\.vite/build/(index\.pre|launcher)\.js"'
 if [ -f "$PKG_JSON" ]; then
   if grep -Eq "$ENTRY_RE" "$PKG_JSON"; then
     echo "Fixing entry point to use frame-fix-entry.js..."
     sed -E -i "s#$ENTRY_RE#\"main\": \"frame-fix-entry.js\"#" "$PKG_JSON"
-  elif ! grep -q '"main": *"frame-fix-entry\.js"' "$PKG_JSON"; then
-    echo "WARN: package.json names an entry point this patch does not know: $(grep -o '"main": *"[^"]*"' "$PKG_JSON")" >&2
-    echo "      The entry point was NOT repointed at frame-fix-entry.js; expect macOS titlebars" >&2
-    echo "      and a renderer shell that never loads. The bundle layout has changed." >&2
+  elif ! grep -Eq '"main"[[:space:]]*:[[:space:]]*"frame-fix-entry\.js"' "$PKG_JSON"; then
+    echo "WARN: package.json names an entry point this patch does not know: $(grep -Eo '"main"[[:space:]]*:[[:space:]]*"[^"]*"' "$PKG_JSON")" >&2
+    echo "      The entry point was NOT repointed at frame-fix-entry.js, so the Linux frame and" >&2
+    echo "      systemPreferences shims will not load: expect the app to exit at startup, or macOS" >&2
+    echo "      titlebars and a renderer shell that never loads. The bundle layout has changed." >&2
   fi
 fi
 
