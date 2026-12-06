@@ -1619,7 +1619,7 @@ doctor() {
                 ok=$((ok + 1))
                 ;;
             unpatched)
-                log_warn "Automount patch: not applied -- folders under /home are refused, so a linked claude.ai chat sees no home folders (run install.sh to apply)"
+                log_warn "Automount patch: not applied -- folders under /home are refused, so a linked claude.ai chat sees no home folders (re-run install.sh; if this warning stays, this checkout's enable-cowork.py does not recognise this build's rule: update the checkout)"
                 warn=$((warn + 1))
                 ;;
         esac
