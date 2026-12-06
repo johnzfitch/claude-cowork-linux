@@ -333,44 +333,58 @@ function resolveBridgeMounts(additionalMounts, { realHome, passwdHome = realHome
   const failed = [];
   if (!additionalMounts || typeof additionalMounts !== 'object') return { mounts, failed };
   const ctx = { realHome, passwdHome, fsops };
-  for (const [name, info] of Object.entries(additionalMounts)) {
-    const rel = info && typeof info === 'object' ? info.path : info;
-    const mode = normalizeMode(info && typeof info === 'object' ? info.mode : undefined);
-    if (typeof name !== 'string' || !/^[A-Za-z0-9._ -]{1,128}$/.test(name) || name === '.' || name === '..') {
-      log('mount refused (bad name)');
-      failed.push(String(name));
-      continue;
+  try {
+    for (const [name, info] of Object.entries(additionalMounts)) {
+      const m = resolveOneMount(name, info, ctx, log);
+      if (m) mounts.push(m);
+      else failed.push(String(name));
     }
-    if (typeof rel !== 'string' || rel === '' || rel.split('/').includes('..')) {
-      log('mount ' + name + ' refused (bad path)');
-      failed.push(name);
-      continue;
-    }
-    const candidates = path.isAbsolute(rel) ? [rel] : ['/' + rel, path.join(realHome, rel)];
-    let found = null;
-    let refused = null;
-    for (const c of candidates) {
-      const r = openExact(c, 'dir', ctx);
-      if (r.refused) { refused = r.refused; break; }
-      if (r.missing) continue;
-      found = r;
-      break;
-    }
-    if (!found) {
-      log('mount ' + name + (refused ? ' refused (' + refused + ')' : ' skipped (not a directory on this computer)'));
-      failed.push(name);
-      continue;
-    }
-    const why = mountRefusal(found.real, realHome);
-    if (why) {
-      fsops.close(found.fd);
-      log('mount ' + name + ' refused (' + why + ')');
-      failed.push(name);
-      continue;
-    }
-    mounts.push({ name, hostPath: found.real, mode, fd: found.fd });
+  } catch (e) {
+    closeAll(fsops, mounts.map((m) => m.fd));
+    throw e;
   }
   return { mounts, failed };
+}
+
+// One connected folder: { name, hostPath, mode, fd } or null (logged).
+function resolveOneMount(name, info, ctx, log) {
+  const rel = info && typeof info === 'object' ? info.path : info;
+  const mode = normalizeMode(info && typeof info === 'object' ? info.mode : undefined);
+  if (typeof name !== 'string' || !/^[A-Za-z0-9._ -]{1,128}$/.test(name) || name === '.' || name === '..') {
+    log('mount refused (bad name)');
+    return null;
+  }
+  if (typeof rel !== 'string' || rel === '' || rel.split('/').includes('..')) {
+    log('mount ' + name + ' refused (bad path)');
+    return null;
+  }
+  const candidates = path.isAbsolute(rel) ? [rel] : ['/' + rel, path.join(ctx.realHome, rel)];
+  let found = null;
+  let refused = null;
+  for (const c of candidates) {
+    const r = openExact(c, 'dir', ctx);
+    if (r.refused) { refused = r.refused; break; }
+    if (r.missing) continue;
+    found = r;
+    break;
+  }
+  if (!found) {
+    log('mount ' + name + (refused ? ' refused (' + refused + ')' : ' skipped (not a directory on this computer)'));
+    return null;
+  }
+  const why = mountRefusal(found.real, ctx.realHome);
+  if (why) {
+    closeAll(ctx.fsops, [found.fd]);
+    log('mount ' + name + ' refused (' + why + ')');
+    return null;
+  }
+  return { name, hostPath: found.real, mode, fd: found.fd };
+}
+
+function closeAll(fsops, fds) {
+  for (const fd of fds) {
+    try { fsops.close(fd); } catch (_) { /* already closed */ }
+  }
 }
 
 // $XDG_CONFIG_HOME/claude-cowork/bridge.json -> { network, readOnlyFiles }
@@ -391,34 +405,46 @@ function loadBridgeOptions({ realHome, passwdHome = realHome, env = process.env,
   result.source = file;
   result.network = cfg && cfg.network === true;
   const list = cfg && Array.isArray(cfg.readOnlyFiles) ? cfg.readOnlyFiles : [];
-  const ctx = { realHome, passwdHome, fsops };
-  for (const entry of list) {
-    if (typeof entry !== 'string' || entry === '') continue;
-    const expanded = entry === '~' || entry.startsWith('~/') ? path.join(realHome, entry.slice(2)) : entry;
-    if (!path.isAbsolute(expanded) || expanded.split('/').includes('..')) {
-      log('readOnlyFiles: ' + entry + ' is not an absolute or ~/ path; skipped');
-      continue;
+  const ctx = { realHome, passwdHome, fsops, optionsDir: path.dirname(file) };
+  try {
+    for (const entry of list) {
+      const f = resolveOneFile(entry, ctx, log);
+      if (f) result.readOnlyFiles.push(f);
     }
-    const r = openExact(expanded, 'file', ctx);
-    if (r.refused) { log('readOnlyFiles: ' + entry + ' ' + r.refused + '; skipped'); continue; }
-    if (r.missing) {
-      log('readOnlyFiles: ' + entry + (r.wrongKind ? ' is not a file' : ' not found') + '; skipped');
-      continue;
-    }
-    const real = r.real;
-    if (!within(real, realHome) || real === realHome) {
-      fsops.close(r.fd);
-      log('readOnlyFiles: ' + entry + ' is outside the home folder; skipped');
-      continue;
-    }
-    if (within(real, path.join(realHome, '.config/Claude')) || within(real, path.dirname(file))) {
-      fsops.close(r.fd);
-      log('readOnlyFiles: ' + entry + ' is app state; skipped');
-      continue;
-    }
-    result.readOnlyFiles.push({ hostPath: real, homeRelative: path.relative(realHome, real), fd: r.fd });
+  } catch (e) {
+    closeAll(fsops, result.readOnlyFiles.map((f) => f.fd));
+    throw e;
   }
   return result;
+}
+
+// One readOnlyFiles entry: { hostPath, homeRelative, fd } or null (logged).
+function resolveOneFile(entry, ctx, log) {
+  if (typeof entry !== 'string' || entry === '') return null;
+  const { realHome } = ctx;
+  const expanded = entry === '~' || entry.startsWith('~/') ? path.join(realHome, entry.slice(2)) : entry;
+  if (!path.isAbsolute(expanded) || expanded.split('/').includes('..')) {
+    log('readOnlyFiles: ' + entry + ' is not an absolute or ~/ path; skipped');
+    return null;
+  }
+  const r = openExact(expanded, 'file', ctx);
+  if (r.refused) { log('readOnlyFiles: ' + entry + ' ' + r.refused + '; skipped'); return null; }
+  if (r.missing) {
+    log('readOnlyFiles: ' + entry + (r.wrongKind ? ' is not a file' : ' not found') + '; skipped');
+    return null;
+  }
+  const real = r.real;
+  if (!within(real, realHome) || real === realHome) {
+    closeAll(ctx.fsops, [r.fd]);
+    log('readOnlyFiles: ' + entry + ' is outside the home folder; skipped');
+    return null;
+  }
+  if (within(real, path.join(realHome, '.config/Claude')) || within(real, ctx.optionsDir)) {
+    closeAll(ctx.fsops, [r.fd]);
+    log('readOnlyFiles: ' + entry + ' is app state; skipped');
+    return null;
+  }
+  return { hostPath: real, homeRelative: path.relative(realHome, real), fd: r.fd };
 }
 
 function findPython(fsops = realFsOps) {

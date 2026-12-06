@@ -200,6 +200,16 @@ test('resolveBridgeMounts: traversal, bad names and missing folders fail without
   assert.deepEqual(fsops.openFds(), []);
 });
 
+test('resolveBridgeMounts / loadBridgeOptions: an unexpected error closes every fd already opened', () => {
+  const fsops = fakeFs({ dirs: [HOME + '/a', HOME + '/b'], files: { [HOME + '/.config/claude-cowork/bridge.json']: '{"readOnlyFiles": ["~/.t1", "~/.t2", "~/missing"]}', [HOME + '/.t1']: '', [HOME + '/.t2']: '' } });
+  const boom = (m) => { if (/gone|missing/.test(m)) throw new Error('log failed'); };
+  assert.throws(() => bs.resolveBridgeMounts({
+    a: { path: 'var/home/u/a', mode: 'rw' }, b: { path: 'var/home/u/b', mode: 'rw' }, gone: { path: 'var/home/u/gone', mode: 'rw' },
+  }, { realHome: HOME, fsops, log: boom }), /log failed/);
+  assert.throws(() => bs.loadBridgeOptions({ realHome: HOME, env: {}, fsops, log: boom }), /log failed/);
+  assert.deepEqual(fsops.openFds(), []);
+});
+
 test('expectedRealPath: only the passwd home prefix is rewritten', () => {
   const ctx = { realHome: HOME, passwdHome: '/home/u' };
   assert.equal(bs.expectedRealPath('/home/u/proj/', ctx), HOME + '/proj');
