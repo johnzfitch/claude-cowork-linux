@@ -1301,6 +1301,85 @@ PYEOF
 # Doctor: preflight validation
 # ============================================================
 
+# The darwin automount-root regex that enable-cowork.py rewrites (#172): any
+# lowercase alternation naming `home`, e.g. /^\/(net|home|network)(\/|$)/ in
+# 5.11492.5. Left in place, every folder under /home is refused, so a linked
+# claude.ai chat sees no home folders. (A Glob/Grep guard elsewhere in the
+# bundle, /^\/(net|home)\//i, lacks the (\/|$) tail and doesn't match.)
+AUTOMOUNT_DARWIN_RE='/\^[\]/[(]([a-z]+[|])*home([|][a-z]+)*[)][(][\]/[|][$][)]/'
+
+# patched | unpatched | absent (this build has no darwin automount rule).
+automount_patch_state() {
+    local build_dir="$1"
+    if grep -rqs --include='index.js' --include='index*.chunk-*.js' \
+        'cowork-automount-patched' "$build_dir" 2>/dev/null; then
+        echo patched
+    elif grep -rqsE --include='index.js' --include='index*.chunk-*.js' \
+        "$AUTOMOUNT_DARWIN_RE" "$build_dir" 2>/dev/null; then
+        echo unpatched
+    else
+        echo absent
+    fi
+}
+
+# Runs bubblewrap with the options a device_bash call uses
+# (stubs/cowork/bridge_sandbox.js): a user namespace with nested ones
+# disabled, a size-capped tmpfs, a folder bound by fd, a read-only root.
+# Needs bubblewrap 0.10.0 or newer and unprivileged user namespaces.
+bridge_bwrap_probe() {
+    local roots=() d
+    for d in bin sbin lib lib64 lib32; do
+        if [[ -L "/$d" ]]; then
+            roots+=(--symlink "$(readlink "/$d")" "/$d")
+        elif [[ -d "/$d" ]]; then
+            roots+=(--ro-bind "/$d" "/$d")
+        fi
+    done
+    bwrap --unshare-user --disable-userns --unshare-pid --unshare-net \
+        --die-with-parent --clearenv \
+        --ro-bind /usr /usr "${roots[@]}" \
+        --proc /proc --dev /dev --size 1048576 --tmpfs /tmp \
+        --ro-bind-fd 3 /probe --remount-ro / \
+        -- /usr/bin/true 3</
+}
+
+# Why device_bash (commands from a linked claude.ai chat) can't run in its
+# sandbox here, one reason per line; prints nothing when it can. The app
+# refuses those commands rather than run them unsandboxed.
+#   $1  LSM list file (default /sys/kernel/security/lsm)
+#   $2  python used for the Landlock helper (default /usr/bin/python3)
+bridge_sandbox_problems() {
+    local lsm_file="${1:-/sys/kernel/security/lsm}"
+    local python="${2:-/usr/bin/python3}"
+    if ! command_exists bwrap; then
+        echo "bubblewrap (bwrap) is not installed"
+    else
+        local err rc=0
+        err=$(bridge_bwrap_probe 2>&1 >/dev/null) || rc=$?
+        if [[ $rc -ne 0 ]]; then
+            err="${err%%$'\n'*}"
+            echo "the bubblewrap probe failed (needs bubblewrap 0.10.0+ and unprivileged user namespaces): ${err:-exit $rc}"
+        fi
+    fi
+    if [[ ! -x "$python" ]]; then
+        echo "$python is missing (it applies the delete guard for read-write folders)"
+    fi
+    if [[ -r "$lsm_file" ]]; then
+        grep -qw landlock "$lsm_file" || echo "Landlock is not active (not listed in $lsm_file)"
+    else
+        # No securityfs (some containers and VMs): ask the kernel instead.
+        local abi=""
+        [[ -x "$python" ]] && abi=$("$python" -I -S -c "$LANDLOCK_ABI_PY" 2>/dev/null)
+        if ! [[ "$abi" =~ ^[0-9]+$ && "$abi" -ge 1 ]]; then
+            echo "can't tell whether Landlock is active ($lsm_file is unreadable)"
+        fi
+    fi
+}
+
+# Prints the kernel's Landlock ABI version (syscall 444 on x86_64 and aarch64;
+# the same query bridge_sandbox.js makes).
+LANDLOCK_ABI_PY='import ctypes;l=ctypes.CDLL(None,use_errno=True);l.syscall.restype=ctypes.c_long;print(l.syscall(444,None,ctypes.c_size_t(0),ctypes.c_uint32(1)))'
+
 doctor() {
     echo ""
     echo "=========================================="
@@ -1525,6 +1604,18 @@ doctor() {
             log_warn "Cowork patch: not applied (run install.sh to apply)"
             warn=$((warn + 1))
         fi
+        # Check the automount patch (#172). Unpatched, the darwin rule refuses
+        # everything under /home: a linked claude.ai chat lists no home folders.
+        case "$(automount_patch_state "$app_dir/.vite/build")" in
+            patched)
+                log_success "Automount patch: applied"
+                ok=$((ok + 1))
+                ;;
+            unpatched)
+                log_warn "Automount patch: not applied -- folders under /home are refused, so a linked claude.ai chat sees no home folders (run install.sh to apply)"
+                warn=$((warn + 1))
+                ;;
+        esac
         # Check stubs
         if [[ -f "$app_dir/node_modules/@ant/claude-swift/js/index.js" ]]; then
             log_success "Swift stub: installed"
@@ -1535,6 +1626,17 @@ doctor() {
         fi
     else
         log_warn "Extracted app: not found at $app_dir (run install.sh)"
+        warn=$((warn + 1))
+    fi
+
+    # --- device_bash sandbox (commands from a linked claude.ai chat) ---
+    local bridge_problems
+    bridge_problems=$(bridge_sandbox_problems)
+    if [[ -z "$bridge_problems" ]]; then
+        log_success "device_bash sandbox: bubblewrap, Landlock and python3 ready"
+        ok=$((ok + 1))
+    else
+        log_warn "device_bash sandbox: can't run here, so commands from a linked claude.ai chat will be refused: $(paste -sd ';' - <<< "$bridge_problems" | sed 's/;/; /g')"
         warn=$((warn + 1))
     fi
 
