@@ -842,6 +842,9 @@ class SwiftAddonStub extends EventEmitter {
 
     // Desktop integration
     this.desktop = {
+      // Read as a property (not called). No macOS accessibility API on Linux,
+      // so no assistive tool is ever reported as active.
+      isAssistiveToolOn: false,
       captureScreenshot: (args) => {
         console.log('[claude-swift] desktop.captureScreenshot()', args);
         return Promise.resolve(null);
@@ -1142,6 +1145,15 @@ class SwiftAddonStub extends EventEmitter {
     };
     this.networkPath = {
       subscribe: (listener) => false,
+    };
+
+    // Updater (asar 19.x): macOS ShipIt staging. Linux has no ShipIt job; an
+    // empty info object has no `label`, so the caller logs "no bundle
+    // identifier" and skips the unstage. removeShipItJob() answers in the
+    // shape its caller reads (`.removed`, `.error`): nothing was removed.
+    this.updater = {
+      getShipItJobInfo: () => ({}),
+      removeShipItJob: () => ({ removed: false }),
     };
 
     // Feature groups (asar 19.x): nativeGroup(name) hands out an object of
