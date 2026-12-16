@@ -231,6 +231,10 @@ const nativeStub = {
   setMacFilePanelGuard: (enabled) => false,
   /** Check that keeps a hung network share from freezing a file panel; false: not in place. */
   setMacPanelFolderLook: (enabled) => false,
+  /** Fix that keeps a window in front of the focused one drawing; "no-add-on" is the asar's own "unavailable" state. */
+  setMacCoveredCheck: (enabled) => 'no-add-on',
+  /** Turns macOS's low-memory pause of background apps on or off; false: Linux has no such pause to switch. */
+  setMacLowMemoryPause: (enabled) => false,
 
   /**
    * Forced exit if quitting stalls. Ignored: on Linux the wrapper's

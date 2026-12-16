@@ -56,7 +56,8 @@ test('claude-native stub answers the asar 19.x page guards and menu hooks', (t) 
       console.log(JSON.stringify({
         types: ['keepMenuKey', 'setMacDataFolderOpen', 'setMacPageMenuGuard',
           'setMacPagePrintGuard', 'setFolderUploadGuard', 'setMacFilePanelGuard',
-          'setMacPanelFolderLook', 'exitWithin', 'readProcessFootprints']
+          'setMacPanelFolderLook', 'setMacCoveredCheck', 'setMacLowMemoryPause', 'exitWithin',
+          'readProcessFootprints']
           .map((name) => typeof native[name]),
         keepMenuKey: native.keepMenuKey('Zoom In', '!'),
         menuGuard: native.setMacPageMenuGuard(true),
@@ -65,6 +66,8 @@ test('claude-native stub answers the asar 19.x page guards and menu hooks', (t) 
         filePanelGuard: native.setMacFilePanelGuard(true),
         panelFolderLook: native.setMacPanelFolderLook(true),
         exitWithin: native.exitWithin(0, 5000),
+        coveredCheck: native.setMacCoveredCheck(true),
+        lowMemoryPause: native.setMacLowMemoryPause(false),
         dataFolder: native.setMacDataFolderOpen(true),
         footprints,
       }));
@@ -75,7 +78,7 @@ test('claude-native stub answers the asar 19.x page guards and menu hooks', (t) 
   assert.equal(child.status, 0, child.stderr);
   const result = JSON.parse(child.stdout.trim().split('\n').pop());
 
-  assert.deepEqual(result.types, Array(9).fill('function'));
+  assert.deepEqual(result.types, Array(11).fill('function'));
   // Electron's accelerators keep handling the key; the add-on claims nothing.
   assert.equal(result.keepMenuKey, false);
   // Linux cannot install these guards. Reporting true would make the app
@@ -89,6 +92,10 @@ test('claude-native stub answers the asar 19.x page guards and menu hooks', (t) 
   // gracefulQuit() already forces the exit on Linux; the stub must not
   // start a second, competing exit timer.
   assert.equal(result.exitWithin, undefined);
+  // "no-add-on" is the state the asar itself uses when the add-on lacks the
+  // call, so it logs "not in place" instead of claiming the fix is on.
+  assert.equal(result.coveredCheck, 'no-add-on');
+  assert.equal(result.lowMemoryPause, false);
   assert.equal(result.dataFolder, undefined);
   // The caller zips the result with its pid list, so the length must match.
   assert.deepEqual(result.footprints, [null, null]);
@@ -102,6 +109,8 @@ test('claude-swift stub reports VM support and no native feature groups', (t) =>
     addon.vm.isVirtualizationSupported().then((support) => {
       console.log(JSON.stringify({
         support,
+        pressureSubscribed: addon.memoryPressure.subscribe(() => {}),
+        networkSubscribed: addon.networkPath.subscribe(() => {}),
         harbor: addon.nativeGroup('harbor') === undefined,
         sableOtter: addon.nativeGroup('sableOtter') === undefined,
       }));
@@ -120,4 +129,8 @@ test('claude-swift stub reports VM support and no native feature groups', (t) =>
   // stub must return undefined, not null, to keep the feature off.
   assert.equal(result.harbor, true);
   assert.equal(result.sableOtter, true);
+  // No Linux source feeds these monitors, so subscribe() must say so; the app
+  // then falls back to "no pressure telemetry" and "neither Low Data nor metered".
+  assert.equal(result.pressureSubscribed, false);
+  assert.equal(result.networkSubscribed, false);
 });
