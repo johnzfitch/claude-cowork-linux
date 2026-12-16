@@ -181,5 +181,25 @@ report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
 assert_has "$report" "[OK] Automount patch: applied" "marker present: reported applied"
 
 # ============================================================
+section "4. Claude binary found only on PATH"
+# ============================================================
+# nvm, volta and custom prefixes put claude where no fixed path looks. The
+# doctor uses the same PATH fallback as the runtime resolver. A host with
+# claude at a fixed absolute path finds that first, so it cannot test this.
+fixed_claude=""
+for p in /usr/local/bin/claude /usr/bin/claude /snap/bin/claude /home/linuxbrew/.linuxbrew/bin/claude; do
+    [[ -x "$p" ]] && { fixed_claude="$p"; break; }
+done
+if [[ -n "$fixed_claude" ]]; then
+    pass "host has $fixed_claude: PATH fallback not exercised"
+else
+    printf '#!/bin/sh\nexit 0\n' > "$FAKE_BIN/claude"
+    chmod +x "$FAKE_BIN/claude"
+    report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
+    assert_has "$report" "[OK] Claude binary: $FAKE_BIN/claude" "claude only on PATH: found"
+    rm -f "$FAKE_BIN/claude"
+fi
+
+# ============================================================
 echo -e "\n${BOLD}Summary:${NC} ${GREEN}${PASS} passed${NC}, ${RED}${FAIL} failed${NC}"
 [[ "$FAIL" -eq 0 ]]

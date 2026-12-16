@@ -286,11 +286,12 @@ $CLAUDE_CODE_PATH                                   (explicit override)
 ~/.npm-global/bin/claude
 /usr/local/bin/claude
 /usr/bin/claude
+/snap/bin/claude
 /home/linuxbrew/.linuxbrew/bin/claude
 ~/.linuxbrew/bin/claude
 ~/.local/share/mise/shims/claude
 ~/.asdf/shims/claude
-claude                                              (PATH lookup)
+which claude                                        (PATH lookup, resolved to an absolute path)
 ```
 
 Desktop-downloaded binaries that are macOS Mach-O files or symlinks are skipped, so a stale download can't cause an exit-127 session.

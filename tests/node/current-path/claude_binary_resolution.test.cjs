@@ -45,10 +45,11 @@ function writeBinary(p, magic) {
 
 // Run resolveClaudeBinaryPath() in a child process so DIRS picks up our
 // temp HOME/XDG_CONFIG_HOME at module-load time.
-function resolveInChild({ tempHome, tempRepoRoot, modulePath }, extraEnv = {}) {
+function resolveInChild({ tempHome, tempRepoRoot, modulePath }, extraEnv = {}, preamble = '') {
   // Exit immediately after resolving so the stub's async event/log noise
   // doesn't append to our marker on stdout.
   const script = `
+    ${preamble}
     const addon = require(${JSON.stringify(modulePath)});
     const r = addon.resolveClaudeBinaryPath();
     process.stdout.write('<<RESOLVED>>' + r + '<<END>>');
@@ -120,4 +121,38 @@ test('a valid Linux ELF in claude-code-vm is preferred', (t) => {
 
   const resolved = resolveInChild(ctx);
   assert.equal(resolved, vmBin, 'a runnable Linux binary in claude-code-vm should win');
+});
+
+// Installs that none of the fixed paths cover (nvm, volta, a custom prefix)
+// only show up on PATH. The resolver used to hand back the bare name
+// "claude" there; it now resolves it to an absolute path with `which`, so
+// the trace log and the spawn see the binary that actually runs.
+test('a claude found only on PATH is returned as an absolute path', (t) => {
+  // Absolute candidates outside any home directory would win over PATH;
+  // a host that has one cannot exercise this fallback.
+  const fixedCandidates = [
+    '/usr/local/bin/claude',
+    '/usr/bin/claude',
+    '/snap/bin/claude',
+    '/home/linuxbrew/.linuxbrew/bin/claude',
+  ];
+  const present = fixedCandidates.find((p) => fs.existsSync(p));
+  if (present) {
+    t.skip(`host has ${present}, which the resolver prefers over PATH`);
+    return;
+  }
+
+  const ctx = stageStub(t);
+  const pathDir = path.join(ctx.tempHome, 'opt', 'node-v22', 'bin');
+  const onPath = path.join(pathDir, 'claude');
+  writeBinary(onPath, Buffer.from('#!/bin/sh\nexit 0\n'));
+
+  // The resolver reads the home directory from the password database, so
+  // point that at the temp home too; otherwise the real ~/.local/bin/claude
+  // of whoever runs the suite would be found first.
+  const resolved = resolveInChild(ctx, {
+    PATH: pathDir + ':/usr/bin:/bin',
+    CLAUDE_CODE_PATH: '',
+  }, `global.__coworkPasswdHomedir = ${JSON.stringify(ctx.tempHome)};`);
+  assert.equal(resolved, onPath);
 });
