@@ -669,9 +669,13 @@ function coworkSpaceRoute(targetUrl) {
 // Issue #174: the welcome screen's heading picks its platform word from the
 // darwin spoof we present to the Cowork gate, so signed-out Linux users see
 // "Claude for Mac". Un-spoofing isn't an option -- that's the whole
-// mechanism -- so this rewrites the rendered text node in place: strike
-// through "Mac" (U+0336 combining overlay, so it stays a plain string that
-// survives minifier rotation) and append "Linux".
+// mechanism -- so this rewrites the rendered heading: "Mac" moves into an
+// <s> element inserted before React's text node, which keeps " Linux".
+// An <s> rather than U+0336 combining overlays: the heading's web font has no
+// glyph for U+0336 and Chromium does not fall back per combining mark, so the
+// overlays rendered as tofu boxes. React's own node is never removed, only
+// its value changed, so later reconciliation still finds it. The <s> is
+// aria-hidden, so screen readers announce "Claude for Linux".
 //
 // The observer is deliberately short-lived, and that is the whole design
 // constraint here. Watching document.body with { subtree, characterData } and
@@ -702,8 +706,6 @@ function buildMacLinuxRewriteScript() {
     '(function(){',
     '  try {',
     '    if (!document.body) return;',
-    '    var STRIKE = "\\u0336";',
-    '    function struck(s) { return s.split("").join(STRIKE) + STRIKE; }',
     '    function rewrite() {',
     '      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);',
     '      var node, hit = false;',
@@ -712,7 +714,11 @@ function buildMacLinuxRewriteScript() {
     '        var el = node.parentElement, depth = 0;',
     '        while (el && depth < 5) {',
     '          if (el.textContent && el.textContent.trim() === "Claude for Mac") {',
-    '            node.nodeValue = struck("Mac") + " Linux";',
+    '            var struck = document.createElement("s");',
+    '            struck.setAttribute("aria-hidden", "true");',
+    '            struck.textContent = "Mac";',
+    '            node.parentElement.insertBefore(struck, node);',
+    '            node.nodeValue = " Linux";',
     '            hit = true;',
     '            break;',
     '          }',
