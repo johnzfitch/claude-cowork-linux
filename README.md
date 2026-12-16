@@ -62,7 +62,8 @@ Claude Cowork is the Claude Desktop mode that works inside a folder you point it
 | **Ubuntu 22.04+** | GNOME / X11, WSLg | Reported working | gnome-keyring provides SecretService; see [WSL2 notes](#-troubleshooting) |
 | **CachyOS** | KDE Plasma (Wayland) | Reported working | Asar 1.40609.0 |
 | **Debian 12+** | Any | Expected | `p7zip-full` from apt |
-| **openSUSE** | Any | Tested | Uses the `7zip` package (not `p7zip`) and `nodejs-default` |
+| **openSUSE Tumbleweed** | KDE Plasma (Wayland) | Tested | Uses the `7zip` package (not `p7zip`) and `nodejs-default`; KDE Wallet via SecretService |
+| **openSUSE Leap** | Any | Expected | Only `p7zip` is packaged; Node.js 18+ may need the `devel:languages:nodejs` repository |
 | **NixOS** | Any | Packaged | Nix flake ([Method 4](#method-4-nix-flake-nixos)); `install.sh` does not work on NixOS |
 
 "Reported working" rows come from contributor reports recorded in [COMPAT.md][compat], not from a maintainer test run.

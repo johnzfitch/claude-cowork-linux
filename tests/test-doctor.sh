@@ -181,5 +181,27 @@ report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
 assert_has "$report" "[OK] Automount patch: applied" "marker present: reported applied"
 
 # ============================================================
+section "4. openSUSE: 7-Zip package name and notify-send"
+# ============================================================
+# Tumbleweed and Slowroll package 7-Zip as "7zip", Leap only as "p7zip".
+# A fake zypper answers the exact-name search the way each release would.
+printf '#!/bin/sh\nexit 0\n' > "$FAKE_BIN/zypper"
+chmod +x "$FAKE_BIN/zypper"
+assert_eq "$(pkg_for_cmd zypper 7z)" "7zip" "zypper finds 7zip: Tumbleweed package name"
+printf '#!/bin/sh\nexit 104\n' > "$FAKE_BIN/zypper"
+assert_eq "$(pkg_for_cmd zypper 7z)" "p7zip" "zypper has no 7zip (Leap): p7zip"
+rm -f "$FAKE_BIN/zypper"
+assert_eq "$(pkg_for_cmd apt 7z)" "p7zip-full" "other package managers are unchanged"
+
+# notify-send is optional: a missing one is a warning naming the package.
+if command -v notify-send >/dev/null 2>&1; then
+    report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
+    assert_has "$report" "[OK] notify-send:" "notify-send present: reported OK"
+else
+    report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
+    assert_has "$report" "[WARN] notify-send: not found" "notify-send missing: a warning"
+fi
+
+# ============================================================
 echo -e "\n${BOLD}Summary:${NC} ${GREEN}${PASS} passed${NC}, ${RED}${FAIL} failed${NC}"
 [[ "$FAIL" -eq 0 ]]
