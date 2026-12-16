@@ -121,6 +121,28 @@ describe('exec_capability_registry', () => {
     });
 
     describe('resolve', () => {
+      // openSUSE ships /usr/bin/git as a symlink to /usr/libexec/git/git.
+      // resolve() looks binaries up by their realpath, so the index of
+      // declared system paths must also know where those paths lead, or git
+      // is blocked on such distros. fs.realpathSync is replaced to model that
+      // layout on any host.
+      it('resolves a declared system path that is a symlink elsewhere', (t) => {
+        const realpathSync = fs.realpathSync;
+        t.after(() => { fs.realpathSync = realpathSync; });
+        fs.realpathSync = (p, ...rest) => (p === '/usr/bin/git'
+          ? '/usr/libexec/git/git'
+          : p === '/usr/libexec/git/git' ? p : realpathSync(p, ...rest));
+
+        const reg = createExecCapabilityRegistry({
+          homedir: os.homedir(),
+          resolveClaudeBinaryPath: () => null,
+        });
+        const result = reg.resolve('/usr/bin/git', ['status']);
+        assert.ok(result, 'a symlinked /usr/bin/git must not be blocked');
+        assert.strictEqual(result.capabilityId, 'system-git');
+        assert.strictEqual(result.cmd, '/usr/libexec/git/git');
+      });
+
       it('rejects null/undefined/empty', () => {
         assert.strictEqual(registry.resolve(null, []), null);
         assert.strictEqual(registry.resolve(undefined, []), null);
@@ -330,7 +352,9 @@ describe('exec_capability_registry', () => {
         if (!git) return t.skip('no git at any SYSTEM_PATHS location');
         const result = registry.resolveDisclaimerCommand([git, 'status']);
         assert.ok(result);
-        assert.strictEqual(result.cmd, git);
+        // System binaries are spawned by realpath (the file that was admitted),
+        // which differs from the declared path where it is a symlink (openSUSE).
+        assert.strictEqual(result.cmd, fs.realpathSync(git));
         assert.deepStrictEqual(result.rest, ['status']);
       });
 

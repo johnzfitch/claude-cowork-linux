@@ -1,5 +1,13 @@
 'use strict';
 
+// Root handle contract (checked against 1.26832.0, the last tested bundle): the
+// result of openRootDir() is only passed to fs.fstat, the *Beneath calls and
+// fs.close, i.e. it is used as a numeric directory fd. It never gets .close()
+// or property access, so returning an fd unconditionally is safe for 1.26832.0.
+// Roots are therefore plain directory fds; the caller closes them.
+// The 19.x fd contract comes from the plan's analysis, not from this check.
+// Evidence: index.chunk-w2M3Ll-M.js (class holding #r, wrappers vt/St/bt/xt).
+
 // Linux implementation of @ant/claude-native's "safe-fs containment" API,
 // introduced in asar 1.22209.x. The native module opens a directory as a root
 // and performs *Beneath operations that cannot escape it (openat2
@@ -42,11 +50,36 @@ function denied(msg) {
   return Object.assign(new Error(msg), { code: 'EACCES' });
 }
 
+// A root is a directory fd (openRootDir, or an openBeneath fd of a directory);
+// a legacy {__safeRoot} object is still accepted. The base path is re-read from
+// /proc on every call -- never cached, fd numbers get reused. The fd itself is
+// the capability: a number reused by another DIRECTORY is accepted and resolves
+// to that directory. Only a non-directory, a deleted directory or an invalid
+// (closed, negative, non-integer) number is refused with EACCES.
 function rootPathOf(root) {
-  if (!root || typeof root.__safeRoot !== 'string') {
+  if (root && typeof root.__safeRoot === 'string') {
+    return root.__safeRoot;
+  }
+  if (!Number.isInteger(root) || root < 0) {
     throw denied('safe-fs: a handle from openRootDir is required');
   }
-  return root.__safeRoot;
+  try {
+    const base = fs.readlinkSync('/proc/self/fd/' + root);
+    if (path.isAbsolute(base) && fs.statSync(base).isDirectory()) {
+      return base;
+    }
+  } catch (_) {
+    // fall through: unreadable /proc entry or vanished directory
+  }
+  throw denied('safe-fs: root handle is not an open directory');
+}
+
+function assertSafeSegment(s) {
+  if (typeof s !== 'string' || s.length === 0 ||
+      s === '.' || s === '..' ||
+      s.indexOf('/') >= 0 || s.indexOf('\\') >= 0 || s.indexOf('\0') >= 0) {
+    throw denied('safe-fs: unsafe path segment: ' + String(s));
+  }
 }
 
 // Join root + single-component segments and prove the result stays within the
@@ -54,13 +87,7 @@ function rootPathOf(root) {
 function resolveBeneath(root, segments) {
   const base = rootPathOf(root);
   const segs = Array.isArray(segments) ? segments : [segments];
-  for (const s of segs) {
-    if (typeof s !== 'string' || s.length === 0 ||
-        s === '.' || s === '..' ||
-        s.indexOf('/') >= 0 || s.indexOf('\\') >= 0 || s.indexOf('\0') >= 0) {
-      throw denied('safe-fs: unsafe path segment: ' + String(s));
-    }
-  }
+  segs.forEach(assertSafeSegment);
   const target = path.resolve(base, ...segs);
   if (target !== base && !target.startsWith(base + path.sep)) {
     throw denied('safe-fs: path escapes root');
@@ -81,19 +108,20 @@ function resolveBeneath(root, segments) {
   return target;
 }
 
+// Opens the root as a directory fd (O_PATH, so a write+search-only directory
+// works) and returns it raw; every op re-derives the path via rootPathOf().
+// Callback API on purpose, see openFd: fs.promises would hand back a FileHandle.
 async function openRootDir(rootPath) {
   if (typeof rootPath !== 'string' || !path.isAbsolute(rootPath)) {
     throw Object.assign(new Error('openRootDir: absolute path required'), { code: 'EINVAL' });
   }
-  // realpath up front so the stored root is canonical (mirrors the native
-  // "open the dir, hold the fd" contract). Throws ENOENT if it doesn't exist —
-  // same failure the caller already handles.
-  const real = await fs.promises.realpath(rootPath);
-  const st = await fs.promises.stat(real);
-  if (!st.isDirectory()) {
-    throw Object.assign(new Error('openRootDir: not a directory: ' + rootPath), { code: 'ENOTDIR' });
+  const c = fs.constants;
+  try {
+    return await fdCall(fs.open, rootPath, O_PATH | c.O_DIRECTORY);
+  } catch (e) {
+    if (!e || e.code !== 'EINVAL') throw e;
+    return fdCall(fs.open, rootPath, c.O_RDONLY | c.O_DIRECTORY);
   }
-  return { __safeRoot: real, close: async () => {} };
 }
 
 const PROC_FD = '/proc/self/fd/';
@@ -210,7 +238,7 @@ async function openFdBeneath(base, p, nflags, fmode) {
 async function mkdirBeneath(root, segments, opts) {
   const base = rootPathOf(root);
   const target = resolveBeneath(root, segments);
-  const o = opts || {};
+  const o = typeof opts === 'number' ? { mode: opts, recursive: false } : opts || {};
   if (target === base) return fs.promises.mkdir(base, o);
   const recursive = typeof o === 'object' && o.recursive === true;
   if (!recursive) {
@@ -255,7 +283,7 @@ async function mkdirBeneath(root, segments, opts) {
   return first;
 }
 
-async function unlinkBeneath(root, segments) {
+async function unlinkBeneath(root, segments, _ignoreReadOnly) {
   const base = rootPathOf(root);
   const target = resolveBeneath(root, segments);
   if (target === base) return fs.promises.unlink(base);
@@ -315,7 +343,14 @@ async function inheritReplacedMode(base, fromPath, toPath) {
   }
 }
 
-async function renameBeneath(root, fromSegments, toSegments) {
+// Rename fromSegments to toSegments beneath root (an fd from openRootDir),
+// replacing an existing destination as rename() does; the destination first
+// takes over the replaced file's permission bits (inheritReplacedMode). Both
+// parents are pinned and neither final component is followed. fileOnly ===
+// true refuses a source that is not a regular file (a symlink included) with
+// EFTYPE. That lstat and the rename are two calls: a source swapped in the
+// pinned directory between them is renamed unchecked, though never outside it.
+async function renameBeneath(root, fromSegments, toSegments, fileOnly) {
   const base = rootPathOf(root);
   const from = resolveBeneath(root, fromSegments);
   const to = resolveBeneath(root, toSegments);
@@ -329,6 +364,9 @@ async function renameBeneath(root, fromSegments, toSegments) {
   }
   return inPinnedParent(base, from, (fromP) =>
     inPinnedParent(base, to, async (toP) => {
+      if (fileOnly === true && !(await fs.promises.lstat(fromP)).isFile()) {
+        throw Object.assign(new Error('EFTYPE: not a regular file'), { code: 'EFTYPE' });
+      }
       await inheritReplacedMode(base, fromP, toP);
       return fs.promises.rename(fromP, toP);
     }));
@@ -362,9 +400,19 @@ const FLAG_MAP = {
   'sa+': fs.constants.O_RDWR | fs.constants.O_CREAT | fs.constants.O_APPEND | fs.constants.O_SYNC,
 };
 
+// Open flags for openBeneath as a number: null or undefined is read-only, a
+// string goes through FLAG_MAP, a number is passed through. A number carrying
+// macOS O_SEARCH (O_EXEC 0x40000000 | O_DIRECTORY 0x100000), the native
+// module's "open this directory as a handle" flag, becomes O_PATH|O_DIRECTORY;
+// both macOS bits are stripped because 0x100000 means __O_SYNC on Linux.
+// Anything else is refused with EACCES.
 function numericFlags(flags) {
   if (flags == null) return FLAG_MAP.r;
-  if (typeof flags === 'number') return flags;
+  if (typeof flags === 'number') {
+    // macOS O_SEARCH (0x40100000); 0x100000 is __O_SYNC on Linux, so strip it.
+    if ((flags & 0x40000000) !== 0) return (flags & ~0x40100000) | O_PATH | fs.constants.O_DIRECTORY;
+    return flags;
+  }
   if (typeof flags === 'string' && Object.prototype.hasOwnProperty.call(FLAG_MAP, flags)) {
     return FLAG_MAP[flags];
   }
@@ -424,6 +472,290 @@ async function openBeneath(root, segments, flags, mode) {
   }
 }
 
+// Shape consumed by the bundle's stat wrapper: plain numbers only. Times are
+// split from the bigint nanosecond values so they keep full precision.
+const NS_PER_SEC = 1000000000n;
+
+function toRawStat(st) {
+  const sec = (ns) => Number(ns / NS_PER_SEC);
+  const nsec = (ns) => Number(ns % NS_PER_SEC);
+  return {
+    dev: Number(st.dev), ino: Number(st.ino), mode: Number(st.mode), nlink: Number(st.nlink),
+    uid: Number(st.uid), gid: Number(st.gid), rdev: Number(st.rdev), size: Number(st.size),
+    blksize: Number(st.blksize), blocks: Number(st.blocks),
+    atimeSec: sec(st.atimeNs), atimeNsec: nsec(st.atimeNs),
+    mtimeSec: sec(st.mtimeNs), mtimeNsec: nsec(st.mtimeNs),
+    ctimeSec: sec(st.ctimeNs), ctimeNsec: nsec(st.ctimeNs),
+    birthtimeSec: sec(st.birthtimeNs), birthtimeNsec: nsec(st.birthtimeNs),
+  };
+}
+
+// Like resolveBeneath, but the final component is only joined, not realpath'ed:
+// stat/handle ops report a final symlink itself, even one pointing outside the
+// root, so only the parent chain is checked (and pinned by the caller).
+function resolveParentBeneath(root, segments) {
+  const segs = Array.isArray(segments) ? segments : [segments];
+  if (segs.length === 0) return rootPathOf(root);
+  const last = segs[segs.length - 1];
+  assertSafeSegment(last);
+  return path.join(resolveBeneath(root, segs.slice(0, -1)), last);
+}
+
+// lstat of target's final component through its pinned parent (never followed).
+async function lstatPinned(base, target) {
+  if (target === base) return toRawStat(await fs.promises.lstat(base, { bigint: true }));
+  return toRawStat(await inPinnedParent(base, target, (p) => fs.promises.lstat(p, { bigint: true })));
+}
+
+// lstat of segments beneath root (an fd from openRootDir). The final component
+// is reported as itself, so a symlink yields the link's own stat even when it
+// points outside the root; only its parent chain must stay inside. Empty
+// segments stat the root. Resolves to the plain-number shape of toRawStat.
+async function lstatBeneath(root, segments) {
+  const base = rootPathOf(root);
+  return lstatPinned(base, resolveParentBeneath(root, segments));
+}
+
+// stat of segments beneath root (an fd from openRootDir): like lstatBeneath,
+// but a final symlink is followed when, and only when, its realpath stays
+// inside the root; a link that leaves the root or dangles is refused with
+// EACCES. Resolves to the plain-number shape of toRawStat.
+async function statBeneath(root, segments) {
+  const base = rootPathOf(root);
+  const target = resolveParentBeneath(root, segments);
+  const st = await lstatPinned(base, target);
+  if ((st.mode & 0o170000) !== 0o120000) return st;
+  // Same rule as openBeneath's ELOOP branch: a link is followed only when its
+  // realpath stays inside the root; the realpath is then lstat'ed through a
+  // pinned parent rather than stat'ed by its (swappable) path.
+  let real;
+  try {
+    real = await fs.promises.realpath(target);
+  } catch (_) {
+    throw denied('safe-fs: symlinked path escapes root');
+  }
+  if (real === base || !isWithin(base, real)) {
+    throw denied('safe-fs: symlinked path escapes root');
+  }
+  return lstatPinned(base, real);
+}
+
+// Opens the final component itself (O_PATH|O_NOFOLLOW: a symlink yields an fd
+// of the link, not its target). The caller owns and closes the fd.
+async function statHandleBeneath(root, segments) {
+  const base = rootPathOf(root);
+  const target = resolveParentBeneath(root, segments);
+  const open = async (p, extra) => {
+    const fd = await openFd(p, O_PATH | extra, 0);
+    try {
+      const st = await fdCall(fs.fstat, fd);
+      await assertFdBeneath(base, fd);
+      return { fd, isSymbolicLink: st.isSymbolicLink() };
+    } catch (e) {
+      closeQuietly(fd);
+      throw e;
+    }
+  };
+  if (target === base) return open(base, fs.constants.O_DIRECTORY);
+  return inPinnedParent(base, target, (p) => open(p, fs.constants.O_NOFOLLOW), (r) => closeQuietly(r.fd));
+}
+
+// Proves that `segments` under `root` still names the single-linked regular
+// file behind `fd` (opened by the caller for writing). Rejects with
+// `EMLINK: <reason>` (handle-links:<n>, name-gone, name-not-regular,
+// name-other, name-links:<n>); resolves when the name matches or when the
+// file behind `fd` has been fully unlinked.
+async function verifyLeafBeneath(root, segments, fd) {
+  const fstatBig = (f) => fdCall(fs.fstat, f, { bigint: true });
+  const fail = (reason) => Object.assign(new Error('EMLINK: ' + reason), { code: 'EMLINK' });
+  const gone = async (reason) => {
+    if ((await fstatBig(fd)).nlink !== 0n) throw fail(reason);
+  };
+
+  const handle = await fstatBig(fd);
+  if (!handle.isFile() || handle.nlink === 0n) return;
+  if (handle.nlink > 1n) throw fail('handle-links:' + handle.nlink);
+
+  let named;
+  try {
+    named = await statHandleBeneath(root, segments);
+  } catch (e) {
+    if (e.code === 'ENOENT' || e.code === 'ENOTDIR') return gone('name-gone');
+    throw e;
+  }
+  try {
+    if (named.isSymbolicLink) return await gone('name-not-regular');
+    const st = await fstatBig(named.fd);
+    if (!st.isFile()) return await gone('name-not-regular');
+    const comparable = handle.dev !== 0n && handle.ino !== 0n && st.dev !== 0n && st.ino !== 0n;
+    if (comparable && (handle.dev !== st.dev || handle.ino !== st.ino)) return await gone('name-other');
+    if (st.nlink !== 1n) return await gone(st.nlink === 0n ? 'name-gone' : 'name-links:' + st.nlink);
+  } finally {
+    closeQuietly(named.fd);
+  }
+}
+
+// Entry shape of readdirBeneath. rawName is only present when the on-disk name
+// is not valid UTF-8, i.e. when `name` cannot round-trip to the real bytes.
+async function toEntry(fd, buf, dirent) {
+  const name = buf.toString('utf8');
+  const entry = { name };
+  if (!Buffer.from(name, 'utf8').equals(buf)) entry.rawName = buf;
+  let isFile = dirent.isFile();
+  let isDirectory = dirent.isDirectory();
+  let isSymbolicLink = dirent.isSymbolicLink();
+  if (!isFile && !isDirectory && !isSymbolicLink) {
+    // DT_UNKNOWN filesystems: ask the kernel through the pinned directory.
+    try {
+      const st = await fs.promises.lstat(Buffer.concat([Buffer.from(PROC_FD + fd + '/'), buf]));
+      isFile = st.isFile();
+      isDirectory = st.isDirectory();
+      isSymbolicLink = st.isSymbolicLink();
+    } catch (_) {
+      // vanished meanwhile: report it as none of the three
+    }
+  }
+  return Object.assign(entry, { isFile, isDirectory, isSymbolicLink });
+}
+
+// Lists the directory behind the pinned path p. The directory itself is opened
+// O_NOFOLLOW (a symlink is never listed) and read via its fd, so the listing
+// cannot be redirected after the check.
+async function listDirAt(base, p, maxEntries) {
+  if (maxEntries !== undefined && !(Number.isInteger(maxEntries) && maxEntries >= 0)) {
+    throw Object.assign(new Error('safe-fs: maxEntries must be a non-negative integer'), { code: 'EINVAL' });
+  }
+  const c = fs.constants;
+  const fd = await openFd(p, c.O_RDONLY | c.O_DIRECTORY | c.O_NOFOLLOW, 0);
+  try {
+    await assertFdBeneath(base, fd);
+    // opendir on the fd's magic link opens a second descriptor of the same
+    // directory; entries are pulled one at a time so maxEntries bounds the work.
+    const dir = await fs.promises.opendir(PROC_FD + fd, { encoding: 'buffer' });
+    const entries = [];
+    let truncated = false;
+    try {
+      for (let d = await dir.read(); d !== null; d = await dir.read()) {
+        if (typeof maxEntries === 'number' && entries.length >= maxEntries) {
+          truncated = true;
+          break;
+        }
+        const buf = Buffer.isBuffer(d.name) ? d.name : Buffer.from(d.name, 'utf8');
+        entries.push(await toEntry(fd, buf, d));
+      }
+    } finally {
+      await dir.close().catch(() => {});
+    }
+    // The directory can be renamed out of the root while it is being read.
+    await assertFdBeneath(base, fd);
+    return { entries, truncated };
+  } finally {
+    closeQuietly(fd);
+  }
+}
+
+// Lists the directory segments beneath root (an fd from openRootDir); empty
+// segments list the root. A final symlink is not followed (ELOOP). maxEntries,
+// when given, is a non-negative integer cap on the entries read. Resolves to
+// { entries, truncated }: entries as built by toEntry, truncated true when the
+// cap cut the listing short.
+async function readdirBeneath(root, segments, maxEntries) {
+  const base = rootPathOf(root);
+  const target = resolveParentBeneath(root, segments);
+  if (target === base) return listDirAt(base, base, maxEntries);
+  return inPinnedParent(base, target, (p) => listDirAt(base, p, maxEntries));
+}
+
+// Removes the empty directory segments beneath root (an fd from openRootDir);
+// its parent is pinned and the final component is not followed. The root
+// itself is refused with EACCES. _ignoreReadOnly is accepted to match the
+// native signature and is ignored on Linux.
+async function rmdirBeneath(root, segments, _ignoreReadOnly) {
+  const base = rootPathOf(root);
+  const target = resolveParentBeneath(root, segments);
+  if (target === base) throw denied('safe-fs: cannot remove the root itself');
+  return inPinnedParent(base, target, (p) => fs.promises.rmdir(p));
+}
+
+// Resolve both names of a two-path op without following either final component;
+// the root on either side is refused, as in renameBeneath.
+function resolveNamePair(root, fromSegments, toSegments) {
+  const base = rootPathOf(root);
+  const from = resolveParentBeneath(root, fromSegments);
+  const to = resolveParentBeneath(root, toSegments);
+  if (from === base || to === base) {
+    throw denied('safe-fs: cannot link or rename the root itself');
+  }
+  return { base, from, to };
+}
+
+// Hard-link the entry fromSegments (a final symlink is linked itself, not followed)
+// as the new name toSegments. root: root fd; both segment lists are relative to it
+// and must be non-empty. EEXIST if toSegments exists.
+async function linkBeneath(root, fromSegments, toSegments) {
+  const { base, from, to } = resolveNamePair(root, fromSegments, toSegments);
+  return inPinnedParent(base, from, (fromP) =>
+    inPinnedParent(base, to, (toP) => fs.promises.link(fromP, toP)));
+}
+
+// Create the symlink segments -> target. target is stored verbatim and must be a
+// non-empty string without NUL; containment is enforced when the link is used.
+async function symlinkBeneath(root, segments, target) {
+  if (typeof target !== 'string' || target.length === 0 || target.includes('\0')) {
+    throw Object.assign(new Error('EINVAL: invalid symlink target'), { code: 'EINVAL' });
+  }
+  const base = rootPathOf(root);
+  const linkPath = resolveParentBeneath(root, segments);
+  if (linkPath === base) throw denied('safe-fs: cannot replace the root itself');
+  return inPinnedParent(base, linkPath, (p) => fs.promises.symlink(target, p));
+}
+
+// link() error codes of a file system without hard links (vfat, exFAT, SMB,
+// many FUSE mounts). Only these send a file move to the rename fallback.
+const LINK_UNSUPPORTED = new Set(['EPERM', 'ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']);
+
+// Move the pinned path fromP onto the pinned path toP only if toP is free;
+// EEXIST otherwise. Used for directories, which cannot be hard-linked, and for
+// files on a file system whose link() is unsupported. This has a
+// check-then-rename window: a name created at toP between the lstat and the
+// rename is replaced. Both paths stay pinned, so the window cannot leave the root.
+async function renameIfNameFree(fromP, toP) {
+  try {
+    await fs.promises.lstat(toP);
+  } catch (e) {
+    if (e.code !== 'ENOENT') throw e;
+    return fs.promises.rename(fromP, toP);
+  }
+  throw Object.assign(new Error('EEXIST: destination exists'), { code: 'EEXIST' });
+}
+
+// Rename fromSegments to toSegments without ever replacing an existing name
+// (EEXIST instead). The source itself is moved, a final symlink is not followed.
+// A regular file moves by link()+unlink(), which is atomic against a racing
+// creator of the destination; where the file system refuses link() it falls
+// back to renameIfNameFree and inherits that function's window.
+async function renameBeneathOntoFreeName(root, fromSegments, toSegments) {
+  const { base, from, to } = resolveNamePair(root, fromSegments, toSegments);
+  return inPinnedParent(base, from, (fromP) =>
+    inPinnedParent(base, to, async (toP) => {
+      if (!(await fs.promises.lstat(fromP)).isFile()) {
+        return renameIfNameFree(fromP, toP);
+      }
+      try {
+        await fs.promises.link(fromP, toP);
+      } catch (e) {
+        if (!e || !LINK_UNSUPPORTED.has(e.code)) throw e;
+        return renameIfNameFree(fromP, toP);
+      }
+      try {
+        await fs.promises.unlink(fromP);
+      } catch (e) {
+        await fs.promises.unlink(toP).catch(() => {});
+        throw e;
+      }
+    }));
+}
+
 module.exports = {
   resolveBeneath,
   openRootDir,
@@ -431,4 +763,13 @@ module.exports = {
   unlinkBeneath,
   renameBeneath,
   openBeneath,
+  lstatBeneath,
+  statBeneath,
+  statHandleBeneath,
+  verifyLeafBeneath,
+  readdirBeneath,
+  rmdirBeneath,
+  linkBeneath,
+  symlinkBeneath,
+  renameBeneathOntoFreeName,
 };

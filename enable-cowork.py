@@ -313,6 +313,13 @@ AUTOMOUNT_DARWIN_LEAK_RE = re.compile(
 )
 AUTOMOUNT_DARWIN_LEAK_MARKER = '/*cowork-automount-patched*/'
 
+# `CLe=process.platform==="darwin"?536870912:SLe` -- the bundle ORs this into
+# fs.open flags. Under the darwin spoof it picks macOS O_NOFOLLOW_ANY
+# (0x20000000), a bit Linux ignores, so the open follows symlinks. The captured
+# fallback is the Linux O_NOFOLLOW operand. Names are minified and rotate.
+NOFOLLOW_ANY_RE = re.compile(r'([\w$]+)=process\.platform===(["`])darwin\2\?536870912:([\w$]+)')
+NOFOLLOW_ANY_MARKER = '/*cowork-nofollow-patched*/'
+
 
 def patch_automount_darwin_leak(filepath):
     """Stop the darwin platform spoof from making the automount-root check
@@ -361,6 +368,30 @@ def patch_automount_darwin_leak(filepath):
             "         Please report it: https://github.com/johnzfitch/claude-cowork-linux/issues",
             file=sys.stderr,
         )
+    return True
+
+
+def patch_nofollow_any(filepath):
+    """Make the bundle's no-follow open flag the Linux O_NOFOLLOW instead of
+    macOS O_NOFOLLOW_ANY, which the darwin spoof would otherwise select."""
+    with open(filepath, 'r') as f:
+        content = f.read()
+
+    if NOFOLLOW_ANY_MARKER in content:
+        print(f"  No-follow open flag: already patched")
+        return True
+
+    new_content, count = NOFOLLOW_ANY_RE.subn(r'\1=\3', content)
+    if count == 0:
+        print(f"  No-follow open flag: no matching site found")
+        return True
+
+    new_content += NOFOLLOW_ANY_MARKER
+
+    with open(filepath, 'w') as f:
+        f.write(new_content)
+
+    print(f"  No-follow open flag patched: {count} site(s) -- O_NOFOLLOW_ANY replaced by the Linux O_NOFOLLOW operand")
     return True
 
 
@@ -568,6 +599,7 @@ if __name__ == "__main__":
     patch_ipc_origin_guards(target)
     patch_platform_return_gates(target)
     patch_automount_darwin_leak(target)
+    patch_nofollow_any(target)
 
     # Every pass above is a regex substitution into minified JS, so a pattern
     # that matches slightly more or less than intended produces a file that is

@@ -19,18 +19,65 @@ function tmpRoot(t) {
   return fs.realpathSync(dir);
 }
 
-test('openRootDir returns a canonical handle; rejects missing dir and files', async (t) => {
+test('openRootDir returns a directory fd; rejects missing dir and files', async (t) => {
   const root = tmpRoot(t);
   const h = await safeFs.openRootDir(root);
-  assert.equal(h.__safeRoot, root);
-  assert.equal(typeof h.close, 'function');
-  await h.close();
+  assert.equal(typeof h, 'number');
+  assert.ok(fs.fstatSync(h).isDirectory());
+  assert.equal(fs.readlinkSync('/proc/self/fd/' + h), fs.realpathSync(root));
+  fs.closeSync(h);
 
-  await assert.rejects(() => safeFs.openRootDir(path.join(root, 'nope')));
+  await assert.rejects(() => safeFs.openRootDir(path.join(root, 'nope')), { code: 'ENOENT' });
   const f = path.join(root, 'file');
   fs.writeFileSync(f, 'x');
-  await assert.rejects(() => safeFs.openRootDir(f), /not a directory/);
-  await assert.rejects(() => safeFs.openRootDir('relative/path'));
+  await assert.rejects(() => safeFs.openRootDir(f), { code: 'ENOTDIR' });
+  await assert.rejects(() => safeFs.openRootDir('relative/path'), { code: 'EINVAL' });
+});
+test('ops accept an fd root', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+
+  await safeFs.mkdirBeneath(h, ['a'], { recursive: true });
+  const fd = await safeFs.openBeneath(h, ['a', 'f'], 'w', 0o600);
+  fs.writeSync(fd, Buffer.from('hi'), 0, 2, 0);
+  fs.closeSync(fd);
+  assert.equal(fs.readFileSync(path.join(root, 'a', 'f'), 'utf8'), 'hi');
+});
+test('a legacy {__safeRoot} object is still accepted', async (t) => {
+  const root = tmpRoot(t);
+  await safeFs.mkdirBeneath({ __safeRoot: root }, ['legacy'], { recursive: true });
+  assert.ok(fs.statSync(path.join(root, 'legacy')).isDirectory());
+});
+test('a closed root fd is refused, even when its number is reused', async (t) => {
+  const root = tmpRoot(t);
+  const victim = path.join(root, 'x');
+  fs.writeFileSync(victim, 'keep');
+  const h = await safeFs.openRootDir(root);
+  fs.closeSync(h);
+
+  // The lowest free fd number is handed out next, so this unrelated regular
+  // file normally takes over the number of the closed root.
+  const other = path.join(tmpRoot(t), 'other');
+  fs.writeFileSync(other, 'data');
+  const reused = fs.openSync(other, 'r');
+  t.after(() => fs.closeSync(reused));
+
+  await assert.rejects(() => safeFs.unlinkBeneath(h, ['x']), { code: 'EACCES' });
+  assert.equal(fs.readFileSync(victim, 'utf8'), 'keep');
+  assert.equal(fs.readFileSync(other, 'utf8'), 'data');
+});
+test('invalid or deleted root handles are refused with EACCES', async (t) => {
+  for (const bad of [-1, 1.5, NaN, null, undefined, 'x']) {
+    await assert.rejects(() => safeFs.unlinkBeneath(bad, ['x']), { code: 'EACCES' });
+  }
+  const root = tmpRoot(t);
+  const gone = path.join(root, 'gone');
+  fs.mkdirSync(gone);
+  const h = await safeFs.openRootDir(gone);
+  t.after(() => fs.closeSync(h));
+  fs.rmdirSync(gone);
+  await assert.rejects(() => safeFs.mkdirBeneath(h, ['a'], { recursive: true }), { code: 'EACCES' });
 });
 test('mkdir/open/write/read/rename/unlink round-trip beneath the root', async (t) => {
   const root = tmpRoot(t);
@@ -604,4 +651,517 @@ test('a FIFO in place of a file is refused at once, for readers and writers', as
   assert.equal(fs.readdirSync('/proc/self/fd').length, before, 'refused FIFO fds leaked');
   // The threadpool is still free.
   await fs.promises.readFile(__filename);
+});
+
+test('mkdirBeneath with a numeric mode creates mode 0700', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  // The 19.x bundle passes the bare number 448 (0o700) and loops for recursive itself.
+  await safeFs.mkdirBeneath(h, ['d'], 448);
+  assert.equal(fs.statSync(path.join(root, 'd')).mode & 0o777, 0o700);
+});
+
+test('unlinkBeneath ignores a third argument', async (t) => {
+  const root = tmpRoot(t);
+  fs.writeFileSync(path.join(root, 'f'), 'x');
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  // ignoreReadOnly is a Windows read-only-attribute switch; meaningless here.
+  await safeFs.unlinkBeneath(h, ['f'], true);
+  assert.equal(fs.existsSync(path.join(root, 'f')), false);
+});
+
+test('renameBeneath fileOnly refuses a directory with EFTYPE', async (t) => {
+  const root = tmpRoot(t);
+  fs.mkdirSync(path.join(root, 'd'));
+  fs.writeFileSync(path.join(root, 'f'), 'x');
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  await assert.rejects(() => safeFs.renameBeneath(h, ['d'], ['d2'], true), { code: 'EFTYPE' });
+  assert.ok(fs.existsSync(path.join(root, 'd')));
+  assert.equal(fs.existsSync(path.join(root, 'd2')), false);
+  // A regular file passes the fileOnly check, and without fileOnly a directory still renames.
+  await safeFs.renameBeneath(h, ['f'], ['f2'], true);
+  assert.ok(fs.existsSync(path.join(root, 'f2')));
+  await safeFs.renameBeneath(h, ['d'], ['d2']);
+  assert.ok(fs.existsSync(path.join(root, 'd2')));
+});
+
+test('openBeneath maps macOS O_SEARCH to a directory fd', async (t) => {
+  const root = tmpRoot(t);
+  fs.mkdirSync(path.join(root, 'd'));
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  const fd = await safeFs.openBeneath(h, ['d'], 1074790400, 0);
+  t.after(() => fs.closeSync(fd));
+  assert.ok(fs.fstatSync(fd).isDirectory());
+  // fdinfo shows the flags the fd was really opened with: O_PATH set, the Linux __O_SYNC bit not.
+  const info = fs.readFileSync('/proc/self/fdinfo/' + fd, 'utf8');
+  const flags = parseInt(/flags:\s*(\d+)/.exec(info)[1], 8);
+  assert.notEqual(flags & 0o10000000, 0); // O_PATH is absent from fs.constants
+  assert.equal(flags & 0x100000, 0);
+  await safeFs.mkdirBeneath(fd, ['sub'], 448);
+  assert.ok(fs.statSync(path.join(root, 'd', 'sub')).isDirectory());
+});
+
+// lstatBeneath / statBeneath / statHandleBeneath: the raw stat object is what
+// the bundle's stat wrapper class consumes; every field must be a JS number.
+const RAW_STAT_FIELDS = [
+  'dev', 'ino', 'mode', 'nlink', 'uid', 'gid', 'rdev', 'size', 'blksize', 'blocks',
+  'atimeSec', 'atimeNsec', 'mtimeSec', 'mtimeNsec', 'ctimeSec', 'ctimeNsec',
+  'birthtimeSec', 'birthtimeNsec',
+];
+
+test('lstatBeneath returns a raw stat with numeric fields', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.writeFileSync(path.join(root, 'f'), 'hello');
+
+  const s = await safeFs.lstatBeneath(h, ['f']);
+  assert.deepEqual(Object.keys(s).sort(), RAW_STAT_FIELDS.slice().sort());
+  for (const k of RAW_STAT_FIELDS) {
+    assert.equal(typeof s[k], 'number', k);
+  }
+  assert.equal(s.mode & 0o170000, 0o100000);
+  assert.equal(s.size, 5);
+  assert.ok(Math.abs(s.mtimeSec * 1e3 + s.mtimeNsec / 1e6 - Date.now()) < 2000);
+  assert.equal(s.ino, Number(fs.lstatSync(path.join(root, 'f'), { bigint: true }).ino));
+});
+
+test('lstatBeneath with no segments stats the root; missing names pass ENOENT through', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.writeFileSync(path.join(root, 'f'), '');
+
+  const s = await safeFs.lstatBeneath(h, []);
+  assert.equal(s.mode & 0o170000, 0o040000);
+  await assert.rejects(() => safeFs.lstatBeneath(h, ['nope']), { code: 'ENOENT' });
+  await assert.rejects(() => safeFs.statBeneath(h, ['nope']), { code: 'ENOENT' });
+  await assert.rejects(() => safeFs.statHandleBeneath(h, ['nope']), { code: 'ENOENT' });
+  await assert.rejects(() => safeFs.lstatBeneath(h, ['f', 'x']), { code: 'ENOTDIR' });
+});
+
+test('lstatBeneath does not follow a final symlink; statBeneath refuses one leaving the root', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.symlinkSync('/etc/passwd', path.join(root, 'out'));
+
+  const s = await safeFs.lstatBeneath(h, ['out']);
+  assert.equal(s.mode & 0o170000, 0o120000);
+  await assert.rejects(() => safeFs.statBeneath(h, ['out']), { code: 'EACCES' });
+
+  fs.symlinkSync('missing', path.join(root, 'dangling'));
+  await assert.rejects(() => safeFs.statBeneath(h, ['dangling']), { code: 'EACCES' });
+
+  fs.symlinkSync('.', path.join(root, 'self'));
+  await assert.rejects(() => safeFs.statBeneath(h, ['self']), { code: 'EACCES' });
+});
+
+test('statBeneath follows an in-root symlink to the target stat', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.writeFileSync(path.join(root, 'real'), 'abc');
+  fs.symlinkSync('real', path.join(root, 'link'));
+
+  const s = await safeFs.statBeneath(h, ['link']);
+  assert.equal(s.mode & 0o170000, 0o100000);
+  assert.equal(s.size, 3);
+  assert.equal(s.ino, Number(fs.statSync(path.join(root, 'real'), { bigint: true }).ino));
+  const plain = await safeFs.statBeneath(h, ['real']);
+  assert.equal(plain.ino, s.ino);
+});
+
+test('statHandleBeneath hands back an O_PATH fd of the link itself', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.symlinkSync('/etc/passwd', path.join(root, 'out'));
+  fs.writeFileSync(path.join(root, 'f'), 'x');
+  fs.mkdirSync(path.join(root, 'd'));
+
+  const link = await safeFs.statHandleBeneath(h, ['out']);
+  assert.equal(link.isSymbolicLink, true);
+  assert.equal(Object.keys(link).sort().join(), 'fd,isSymbolicLink');
+  assert.equal(
+    fs.fstatSync(link.fd, { bigint: true }).ino,
+    fs.lstatSync(path.join(root, 'out'), { bigint: true }).ino,
+  );
+  fs.closeSync(link.fd);
+
+  const file = await safeFs.statHandleBeneath(h, ['f']);
+  assert.equal(file.isSymbolicLink, false);
+  fs.closeSync(file.fd);
+
+  const dir = await safeFs.statHandleBeneath(h, ['d']);
+  assert.equal(dir.isSymbolicLink, false);
+  fs.closeSync(dir.fd);
+
+  const rootFd = await safeFs.statHandleBeneath(h, []);
+  assert.equal(rootFd.isSymbolicLink, false);
+  assert.ok(fs.fstatSync(rootFd.fd).isDirectory());
+  fs.closeSync(rootFd.fd);
+});
+
+test('stat ops report EACCES when their directory is moved out mid-op, without leaking an fd', async (t) => {
+  const root = tmpRoot(t);
+  const outside = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.writeFileSync(path.join(root, 'x'), '');
+  const before = fs.readdirSync('/proc/self/fd').length;
+
+  for (const [name, op] of [
+    ['lstatBeneath', (seg) => safeFs.lstatBeneath(h, seg)],
+    ['statBeneath', (seg) => safeFs.statBeneath(h, seg)],
+    ['statHandleBeneath', (seg) => safeFs.statHandleBeneath(h, seg)],
+  ]) {
+    fs.promises.readlink = REAL_READLINK;
+    fs.mkdirSync(path.join(root, name));
+    fs.writeFileSync(path.join(root, name, 'x'), '');
+    // call 1 = parent verification; the directory leaves the root right after.
+    moveOnReadlinkCall(t, 1, path.join(root, name), path.join(outside, name));
+    await assert.rejects(() => op([name, 'x']), { code: 'EACCES' }, name);
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fs.readdirSync('/proc/self/fd').length, before, 'statHandleBeneath leaked its fd');
+});
+
+test('readdirBeneath lists entries with plain boolean type flags', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.writeFileSync(path.join(root, 'file'), 'x');
+  fs.mkdirSync(path.join(root, 'dir'));
+  fs.symlinkSync('file', path.join(root, 'link'));
+
+  const { entries, truncated } = await safeFs.readdirBeneath(h, []);
+  assert.equal(truncated, false);
+  const byName = Object.fromEntries(entries.map((e) => [e.name, e]));
+  assert.deepEqual(Object.keys(byName).sort(), ['dir', 'file', 'link']);
+  assert.deepEqual(byName.file, { name: 'file', isFile: true, isDirectory: false, isSymbolicLink: false });
+  assert.deepEqual(byName.dir, { name: 'dir', isFile: false, isDirectory: true, isSymbolicLink: false });
+  assert.deepEqual(byName.link, { name: 'link', isFile: false, isDirectory: false, isSymbolicLink: true });
+
+  fs.writeFileSync(path.join(root, 'dir', 'inner'), '');
+  const sub = await safeFs.readdirBeneath(h, ['dir']);
+  assert.deepEqual(sub.entries.map((e) => e.name), ['inner']);
+});
+
+test('readdirBeneath truncates at maxEntries and reports it', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  for (const n of ['a', 'b', 'c']) fs.writeFileSync(path.join(root, n), '');
+
+  const cut = await safeFs.readdirBeneath(h, [], 2);
+  assert.equal(cut.entries.length, 2);
+  assert.equal(cut.truncated, true);
+  const exact = await safeFs.readdirBeneath(h, [], 3);
+  assert.equal(exact.entries.length, 3);
+  assert.equal(exact.truncated, false);
+});
+
+test('readdirBeneath keeps the raw bytes of a non-UTF-8 name', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  const raw = Buffer.from([0x66, 0xff]);
+  fs.writeFileSync(Buffer.concat([Buffer.from(root + '/'), raw]), 'x');
+  fs.writeFileSync(path.join(root, 'plain'), '');
+
+  const { entries } = await safeFs.readdirBeneath(h, []);
+  const odd = entries.find((e) => e.rawName !== undefined);
+  assert.ok(odd, 'entry with rawName expected');
+  assert.ok(odd.rawName.equals(raw));
+  assert.equal(odd.isFile, true);
+  const plain = entries.find((e) => e.name === 'plain');
+  assert.equal('rawName' in plain, false);
+});
+
+test('readdirBeneath refuses a symlink to an outside directory', async (t) => {
+  const root = tmpRoot(t);
+  const outside = tmpRoot(t);
+  fs.writeFileSync(path.join(outside, 'secret'), '');
+  fs.symlinkSync(outside, path.join(root, 'out'));
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+
+  // The final component is never followed: O_DIRECTORY|O_NOFOLLOW fails.
+  await assert.rejects(() => safeFs.readdirBeneath(h, ['out']), { code: 'ENOTDIR' });
+});
+
+test('readdirBeneath reports EACCES when its directory is moved out mid-op, without leaking an fd', async (t) => {
+  const root = tmpRoot(t);
+  const outside = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.mkdirSync(path.join(root, 'sub'));
+  fs.mkdirSync(path.join(root, 'sub', 'x'));
+  const before = fs.readdirSync('/proc/self/fd').length;
+
+  fs.promises.readlink = REAL_READLINK;
+  moveOnReadlinkCall(t, 1, path.join(root, 'sub'), path.join(outside, 'sub'));
+  await assert.rejects(() => safeFs.readdirBeneath(h, ['sub', 'x']), { code: 'EACCES' });
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fs.readdirSync('/proc/self/fd').length, before);
+});
+
+test('rmdirBeneath removes an empty directory, refuses a full one and the root', async (t) => {
+  const root = tmpRoot(t);
+  const outside = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.mkdirSync(path.join(root, 'empty'));
+  fs.mkdirSync(path.join(root, 'full'));
+  fs.writeFileSync(path.join(root, 'full', 'x'), '');
+  fs.symlinkSync(outside, path.join(root, 'out'));
+
+  await safeFs.rmdirBeneath(h, ['empty']);
+  assert.equal(fs.existsSync(path.join(root, 'empty')), false);
+  await assert.rejects(() => safeFs.rmdirBeneath(h, ['full']), { code: 'ENOTEMPTY' });
+  await assert.rejects(() => safeFs.rmdirBeneath(h, []), { code: 'EACCES' });
+  // An outside-pointing link name is not followed: rmdir on a symlink is ENOTDIR.
+  await assert.rejects(() => safeFs.rmdirBeneath(h, ['out']), { code: 'ENOTDIR' });
+  assert.equal(fs.existsSync(outside), true);
+});
+
+test('readdirBeneath rejects when the listed directory itself is moved out after its fd check', async (t) => {
+  const root = tmpRoot(t);
+  const outside = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.mkdirSync(path.join(root, 'sub'));
+  fs.writeFileSync(path.join(root, 'sub', 'x'), '');
+
+  // readlink call 1 verifies the parent, call 2 verifies the target directory;
+  // moving it right after call 2 is only caught by a check after the listing.
+  fs.promises.readlink = REAL_READLINK;
+  moveOnReadlinkCall(t, 2, path.join(root, 'sub'), path.join(outside, 'sub'));
+  await assert.rejects(() => safeFs.readdirBeneath(h, ['sub']), { code: 'EACCES' });
+});
+
+test('readdirBeneath stops reading after maxEntries + 1 entries and validates maxEntries', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  for (let i = 0; i < 50; i++) fs.writeFileSync(path.join(root, 'f' + i), '');
+  const before = fs.readdirSync('/proc/self/fd').length;
+
+  let reads = 0;
+  const realOpendir = fs.promises.opendir;
+  fs.promises.opendir = async function (...args) {
+    const dir = await realOpendir.apply(this, args);
+    const realRead = dir.read.bind(dir);
+    dir.read = async () => {
+      reads++;
+      return realRead();
+    };
+    return dir;
+  };
+  t.after(() => { fs.promises.opendir = realOpendir; });
+
+  const res = await safeFs.readdirBeneath(h, [], 1);
+  assert.equal(res.entries.length, 1);
+  assert.equal(res.truncated, true);
+  assert.equal(reads, 2, 'only maxEntries + 1 directory reads expected');
+
+  for (const bad of [-1, 1.5, '2', NaN]) {
+    await assert.rejects(() => safeFs.readdirBeneath(h, [], bad), { code: 'EINVAL' }, String(bad));
+  }
+  await new Promise((r) => setTimeout(r, 20));
+  assert.equal(fs.readdirSync('/proc/self/fd').length, before, 'leaked an fd');
+});
+
+test('linkBeneath adds a second name for the same inode and refuses the root', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.writeFileSync(path.join(root, 'a'), 'data');
+
+  await safeFs.linkBeneath(h, ['a'], ['b']);
+  assert.equal(fs.statSync(path.join(root, 'a')).ino, fs.statSync(path.join(root, 'b')).ino);
+  await assert.rejects(() => safeFs.linkBeneath(h, ['a'], ['b']), { code: 'EEXIST' });
+  await assert.rejects(() => safeFs.linkBeneath(h, [], ['c']), { code: 'EACCES' });
+  await assert.rejects(() => safeFs.linkBeneath(h, ['a'], []), { code: 'EACCES' });
+});
+
+test('linkBeneath from a symlink links the symlink itself', async (t) => {
+  const root = tmpRoot(t);
+  const outside = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.symlinkSync(outside, path.join(root, 'out'));
+
+  await safeFs.linkBeneath(h, ['out'], ['out2']);
+  assert.ok(fs.lstatSync(path.join(root, 'out2')).isSymbolicLink());
+  assert.equal(fs.readlinkSync(path.join(root, 'out2')), outside);
+});
+
+test('symlinkBeneath stores the target verbatim; using it to leave the root is refused', async (t) => {
+  const root = tmpRoot(t);
+  const outside = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+
+  await safeFs.symlinkBeneath(h, ['out'], outside);
+  assert.equal(fs.readlinkSync(path.join(root, 'out')), outside);
+  await assert.rejects(() => safeFs.openBeneath(h, ['out', 'x'], 'w'), { code: 'EACCES' });
+  assert.equal(fs.existsSync(path.join(outside, 'x')), false);
+  await assert.rejects(() => safeFs.symlinkBeneath(h, ['out'], 'rel'), { code: 'EEXIST' });
+  await assert.rejects(() => safeFs.symlinkBeneath(h, [], 'rel'), { code: 'EACCES' });
+});
+
+test('symlinkBeneath rejects an empty, non-string or NUL-containing target with EINVAL', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+
+  for (const bad of ['', 'a\0b', null, undefined, 5, {}]) {
+    await assert.rejects(() => safeFs.symlinkBeneath(h, ['l'], bad), { code: 'EINVAL' });
+  }
+  assert.equal(fs.readdirSync(root).length, 0);
+});
+
+test('renameBeneathOntoFreeName moves a file and never replaces an existing name', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.writeFileSync(path.join(root, 'a'), 'new');
+  fs.writeFileSync(path.join(root, 'taken'), 'old');
+
+  await safeFs.renameBeneathOntoFreeName(h, ['a'], ['b']);
+  assert.equal(fs.existsSync(path.join(root, 'a')), false);
+  assert.equal(fs.readFileSync(path.join(root, 'b'), 'utf8'), 'new');
+
+  await assert.rejects(() => safeFs.renameBeneathOntoFreeName(h, ['b'], ['taken']), { code: 'EEXIST' });
+  assert.equal(fs.readFileSync(path.join(root, 'taken'), 'utf8'), 'old');
+  assert.equal(fs.readFileSync(path.join(root, 'b'), 'utf8'), 'new');
+  await assert.rejects(() => safeFs.renameBeneathOntoFreeName(h, ['nope'], ['c']), { code: 'ENOENT' });
+  await assert.rejects(() => safeFs.renameBeneathOntoFreeName(h, [], ['c']), { code: 'EACCES' });
+  await assert.rejects(() => safeFs.renameBeneathOntoFreeName(h, ['b'], []), { code: 'EACCES' });
+});
+
+test('renameBeneathOntoFreeName falls back to rename where the file system has no hard links', async (t) => {
+  // vfat, exFAT, SMB and many FUSE mounts refuse link() with EPERM, ENOTSUP,
+  // EOPNOTSUPP or ENOSYS. A file move there must still succeed, through the
+  // same lstat-then-rename path that directories take.
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  const realLink = fs.promises.link;
+  t.after(() => { fs.promises.link = realLink; });
+  let linkError = { code: 'EPERM' };
+  fs.promises.link = async () => { throw Object.assign(new Error('link refused'), linkError); };
+  fs.writeFileSync(path.join(root, 'a'), 'new');
+  fs.writeFileSync(path.join(root, 'taken'), 'old');
+
+  await safeFs.renameBeneathOntoFreeName(h, ['a'], ['b']);
+  assert.equal(fs.existsSync(path.join(root, 'a')), false);
+  assert.equal(fs.readFileSync(path.join(root, 'b'), 'utf8'), 'new');
+
+  // The fallback still never replaces an existing name.
+  await assert.rejects(() => safeFs.renameBeneathOntoFreeName(h, ['b'], ['taken']), { code: 'EEXIST' });
+  assert.equal(fs.readFileSync(path.join(root, 'taken'), 'utf8'), 'old');
+  assert.equal(fs.readFileSync(path.join(root, 'b'), 'utf8'), 'new');
+
+  // The other "unsupported" codes take the same fallback.
+  for (const code of ['ENOTSUP', 'EOPNOTSUPP', 'ENOSYS']) {
+    linkError = { code };
+    await safeFs.renameBeneathOntoFreeName(h, ['b'], ['b-' + code]);
+    await safeFs.renameBeneathOntoFreeName(h, ['b-' + code], ['b']);
+  }
+  assert.equal(fs.readFileSync(path.join(root, 'b'), 'utf8'), 'new');
+
+  // Any other link() error is passed through, and nothing is moved.
+  linkError = { code: 'EIO' };
+  await assert.rejects(() => safeFs.renameBeneathOntoFreeName(h, ['b'], ['c']), { code: 'EIO' });
+  assert.equal(fs.existsSync(path.join(root, 'c')), false);
+  assert.equal(fs.readFileSync(path.join(root, 'b'), 'utf8'), 'new');
+});
+
+test('renameBeneathOntoFreeName moves a directory to a free name and refuses an existing one', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  fs.mkdirSync(path.join(root, 'd'));
+  fs.writeFileSync(path.join(root, 'd', 'x'), '');
+  fs.mkdirSync(path.join(root, 'e'));
+
+  await assert.rejects(() => safeFs.renameBeneathOntoFreeName(h, ['d'], ['e']), { code: 'EEXIST' });
+  assert.equal(fs.existsSync(path.join(root, 'd', 'x')), true);
+  await safeFs.renameBeneathOntoFreeName(h, ['d'], ['d2']);
+  assert.equal(fs.existsSync(path.join(root, 'd')), false);
+  assert.equal(fs.existsSync(path.join(root, 'd2', 'x')), true);
+});
+
+test('link family reports EACCES when the source parent is moved out mid-op', async (t) => {
+  const root = tmpRoot(t);
+  const outside = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+
+  for (const [name, op] of [
+    ['linkBeneath', (seg) => safeFs.linkBeneath(h, seg, ['made'])],
+    ['renameBeneathOntoFreeName', (seg) => safeFs.renameBeneathOntoFreeName(h, seg, ['made'])],
+  ]) {
+    fs.promises.readlink = REAL_READLINK;
+    fs.mkdirSync(path.join(root, name));
+    fs.writeFileSync(path.join(root, name, 'x'), '');
+    moveOnReadlinkCall(t, 1, path.join(root, name), path.join(outside, name));
+    await assert.rejects(() => op([name, 'x']), { code: 'EACCES' }, name);
+    // The check after the op is what reports the escape; nothing may appear outside the root.
+    assert.deepEqual(fs.readdirSync(outside).filter((e) => e !== 'linkBeneath' && e !== name), [], name);
+    assert.equal(fs.existsSync(path.join(outside, name, 'made')), false, name);
+    fs.rmSync(path.join(root, 'made'), { force: true });
+  }
+});
+
+test('verifyLeafBeneath proves the name still names the single-linked handle', async (t) => {
+  const root = tmpRoot(t);
+  const h = await safeFs.openRootDir(root);
+  t.after(() => fs.closeSync(h));
+  const f = path.join(root, 'f');
+
+  // Each scenario starts with a fresh single-link file `f` that is held open
+  // (as the bundle does after opening an existing file for writing), then
+  // changes the directory entry behind the open fd's back.
+  const scenarios = [
+    ['unchanged', () => {}, null],
+    ['extra hard link', () => fs.linkSync(f, path.join(root, 'f2')), 'EMLINK: handle-links:2'],
+    ['renamed away', () => fs.renameSync(f, path.join(root, 'moved')), 'EMLINK: name-gone'],
+    ['renamed away, new file at name', () => {
+      fs.renameSync(f, path.join(root, 'moved'));
+      fs.writeFileSync(f, 'other');
+    }, 'EMLINK: name-other'],
+    ['renamed away, symlink at name', () => {
+      fs.renameSync(f, path.join(root, 'moved'));
+      fs.symlinkSync(path.join(root, 'moved'), f);
+    }, 'EMLINK: name-not-regular'],
+    ['unlinked (nothing left to protect)', () => fs.unlinkSync(f), null],
+  ];
+
+  for (const [label, mutate, message] of scenarios) {
+    for (const e of fs.readdirSync(root)) fs.rmSync(path.join(root, e), { force: true });
+    fs.writeFileSync(f, 'x');
+    const fd = fs.openSync(f, 'r+');
+    try {
+      mutate();
+      if (message === null) {
+        await safeFs.verifyLeafBeneath(h, ['f'], fd);
+      } else {
+        await assert.rejects(
+          () => safeFs.verifyLeafBeneath(h, ['f'], fd),
+          (e) => e.message === message && e.code === 'EMLINK',
+          label,
+        );
+      }
+    } finally {
+      fs.closeSync(fd);
+    }
+  }
 });

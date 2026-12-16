@@ -68,6 +68,18 @@ function createExecCapabilityRegistry({
       systemPathIndex.set(paths[pi], 'system-' + name);
     }
   }
+  // resolve() looks binaries up by realpath, so also index where each declared
+  // path leads (openSUSE: /usr/bin/git -> /usr/libexec/git/git). Declared paths
+  // keep precedence; a target only maps to the tool whose path points at it.
+  for (var tool in SYSTEM_PATHS) {
+    var declared = SYSTEM_PATHS[tool];
+    for (var di = 0; di < declared.length; di++) {
+      var target = realpathSafe(declared[di]);
+      if (target && !systemPathIndex.has(target)) {
+        systemPathIndex.set(target, 'system-' + tool);
+      }
+    }
+  }
 
   var USER_MCP_PREFIXES = Object.freeze([
     home + '/.local/bin/',

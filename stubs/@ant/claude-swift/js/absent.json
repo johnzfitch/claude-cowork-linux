@@ -1,0 +1,10 @@
+{
+  "keychain": "Chrome Safe Storage import; the caller warns it is not available and carries on",
+  "sessionHalo": "the caller checks for presence before using it",
+  "permissionFixer": "the caller checks for presence before using it",
+  "permissionFixer.run": "reached only after `!e?.permissionFixer` presence check, which throws a handled 'not available' error",
+  "simulatorView": "the caller checks for presence before using it",
+  "simulatorView.deviceHubUnseenSeconds": "optional-chained call (`simulatorView?.deviceHubUnseenSeconds?.()`) inside try/catch",
+  "computerUse": "the caller presence-checks it (`if(!e.computerUse)throw Error(\"claude-swift computerUse namespace is missing ...\")`, elsewhere `?.computerUse?.display`); absent, computer use stays off",
+  "runEdrExtensionJson": "called only when present (`n ? {runEdrExtension...} : ...`); macOS EDR extension"
+}
