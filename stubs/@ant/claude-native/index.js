@@ -210,6 +210,36 @@ const nativeStub = {
   // Screen capture — deny by default (Linux has no TCC prompt)
   hasScreenCapturePermission: () => false,
   requestScreenCapturePermission: () => Promise.resolve(false),
+
+  // macOS page guards and menu hooks (asar 19.x). The add-on hooks AppKit so
+  // pages cannot open menus, print dialogs or file panels, or receive dropped
+  // folders, without the user's consent. Linux has no such hook, so every
+  // guard reports false ("not in place") instead of claiming a protection
+  // that does not exist; the app logs that and carries on.
+
+  /** Keeps an AppKit key equivalent for a menu item; false leaves Electron's accelerator in charge. */
+  keepMenuKey: (label, key) => false,
+  /** Whether the data folder may be opened in Finder; nothing to configure on Linux. */
+  setMacDataFolderOpen: (allowed) => { trace('guard', 'setMacDataFolderOpen ignored on Linux', { allowed }); },
+  /** Guard against page-initiated context menus; false: not in place. */
+  setMacPageMenuGuard: (enabled) => false,
+  /** Guard against page-initiated print dialogs; false: not in place. */
+  setMacPagePrintGuard: (enabled) => false,
+  /** Confirmation before pages receive uploaded folders; false: not in place. */
+  setFolderUploadGuard: (enabled, onRequest) => false,
+  /** Guard that stops hiding a window from answering its file dialog; false: not in place. */
+  setMacFilePanelGuard: (enabled) => false,
+  /** Check that keeps a hung network share from freezing a file panel; false: not in place. */
+  setMacPanelFolderLook: (enabled) => false,
+
+  /**
+   * Forced exit if quitting stalls. Ignored: on Linux the wrapper's
+   * gracefulQuit() already ends the process with app.exit().
+   */
+  exitWithin: (exitCode, timeoutMs) => { trace('quit', 'exitWithin ignored on Linux', { exitCode, timeoutMs }); },
+
+  /** Memory footprint per pid; one null per pid since Linux has no equivalent here. */
+  readProcessFootprints: (pids) => Promise.resolve((Array.isArray(pids) ? pids : []).map(() => null)),
 };
 
 // ============================================================

@@ -1790,6 +1790,17 @@ Module.prototype.require = function(id) {
       console.log('[Frame Fix] setAsDefaultProtocolClient patched (no-op on Linux)');
     }
 
+    // app.isActive() is macOS-only ("is Claude the frontmost app"); asar 19.x
+    // calls it when placing sheets. On Linux, a focused Claude window is the
+    // closest equivalent.
+    if (REAL_PLATFORM === 'linux' && _app && typeof _app.isActive !== 'function') {
+      _app.isActive = function() {
+        const BW = global.__coworkPatchedBrowserWindow || module.BrowserWindow;
+        return Boolean(BW && BW.getFocusedWindow());
+      };
+      console.log('[Frame Fix] app.isActive stubbed (focused window check)');
+    }
+
     // Patch BrowserWindow to stub macOS-only methods and handle close events
     // The asar's close handler does `if (isMac()) return;` which swallows
     // close events since we spoof darwin. We prepend a listener that forces
