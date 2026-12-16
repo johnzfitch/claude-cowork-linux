@@ -1504,7 +1504,10 @@ doctor() {
         "$HOME/.local/bin/claude" \
         "$HOME/.npm-global/bin/claude" \
         "/usr/local/bin/claude" \
-        "/usr/bin/claude"; do
+        "/usr/bin/claude" \
+        "/snap/bin/claude" \
+        "/home/linuxbrew/.linuxbrew/bin/claude" \
+        "$HOME/.linuxbrew/bin/claude"; do
         if [[ -x "$p" ]]; then
             claude_found="$p"
             break
@@ -1514,6 +1517,10 @@ doctor() {
     local vm_root="${XDG_CONFIG_HOME:-$HOME/.config}/Claude/claude-code-vm"
     if [[ -z "$claude_found" && -d "$vm_root" ]]; then
         claude_found=$(find "$vm_root" -name claude -type f -executable 2>/dev/null | head -1)
+    fi
+    # Same PATH fallback as the runtime resolver (nvm, volta, custom prefixes)
+    if [[ -z "$claude_found" ]] && command_exists claude; then
+        claude_found="$(command -v claude)"
     fi
     if [[ -n "$claude_found" ]]; then
         log_success "Claude binary: $claude_found"
