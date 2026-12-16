@@ -512,7 +512,27 @@ sudo pacman -S libnotify
 
 # Debian/Ubuntu
 sudo apt install libnotify-bin
+
+# openSUSE
+sudo zypper install libnotify-tools
 ```
+
+`claude-desktop --doctor` reports a missing `notify-send` with the package name for your distro.
+
+</details>
+
+<details>
+<summary><strong>openSUSE notes</strong></summary>
+
+- **7-Zip**: Tumbleweed and Slowroll package it as `7zip`, Leap only as `p7zip`. `install.sh` picks whichever exists.
+- **Node.js**: `nodejs-default` on Leap 15.6 is Node 16, too old for the installer (18+). Add the community repository and install a newer release; the installer prints these commands when it finds an old Node on openSUSE:
+  ```bash
+  sudo zypper ar https://download.opensuse.org/repositories/devel:/languages:/nodejs/openSUSE_Leap_$(. /etc/os-release && echo $VERSION_ID)/ nodejs-community
+  sudo zypper refresh && sudo zypper install nodejs20 npm20
+  ```
+- **npm** must be installed explicitly; `nodejs-default` does not always pull it in.
+- **KDE Wallet**: `kwalletd6` exposes `org.freedesktop.secrets`, so the launcher uses the keyring instead of `--password-store=basic`.
+- **User namespaces**: Tumbleweed kernels allow unprivileged user namespaces without the `unprivileged_userns_clone` sysctl, so bubblewrap works out of the box.
 
 </details>
 
