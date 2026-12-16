@@ -75,6 +75,7 @@ function wrapSpawn(t){return process.platform!=="darwin"?t:{cmd:rpt(),args:[t.cm
 const res=kk.app.isPackaged?process.resourcesPath:someFallback;
 const host=kk.app.isPackaged?jn.join(process.resourcesPath,"app.asar","mcp-runtime","nodeHost.js"):jn.join(kk.app.getAppPath(),"nodeHost.js");
 function Ce(e){let t=process.platform==="darwin"?/^\/(net|home)(\/|$)/:/^\/net(\/|$)/;return[e,F(e)].filter(x=>x!==null).some(x=>t.test(S(x)))}
+var SLe=sa.O_NOFOLLOW??0,CLe=process.platform==="darwin"?536870912:SLe;
 async function mkSock(u,o){if(o?.forceWs||!fJ9()){return new WsTr(new sw.default(u))}return new NetTr(new q7.net.WebSocket(u))}
 class BridgeConn{wantedTransport(){return fJ9()&&!this.forceWsTransport?"net":"ws"}}
 EOF
@@ -109,6 +110,7 @@ const res=T.app.isPackaged?process.resourcesPath:someFallback;
 function c(e,t){let n=i.app.isPackaged?r.default.join(process.resourcesPath,`app.asar`):i.app.getAppPath();return r.default.join(n,`.vite`)}
 function v(){return o.default.join(process.resourcesPath,`app.asar`,`.vite`,`build`,`shell-path-worker`,`shellPathWorker.js`)}
 function Ce(e){let t=process.platform===`darwin`?/^\/(net|home)(\/|$)/:/^\/net(\/|$)/;return[e,F(e)].filter(x=>x!==null).some(x=>t.test(S(x)))}
+var SLe=sa.O_NOFOLLOW??0,CLe=process.platform===`darwin`?536870912:SLe;
 async function mkSock(u,o){if(o?.forceWs||!fJ9()){return new WsTr(new sw.default(u))}return new NetTr(new q7.net.WebSocket(u))}
 class BridgeConn{wantedTransport(){return fJ9()&&!this.forceWsTransport?`net`:`ws`}}
 EOF
@@ -148,6 +150,23 @@ refute_grep  "$CHUNK" 'error:`Unsupported platform'    "return-style platform ga
 assert_grep  "$CHUNK" 'cowork-automount-patched'       "automount marker present"
 refute_grep  "$CHUNK" 'net\|home'                      "automount: darwin branch (/home) removed"
 assert_grep  "$CHUNK" 'let t=/\^\\/net'                 "automount: /net branch survives -- still refused"
+# No-follow open flag. `CLe=process.platform==="darwin"?536870912:SLe` picks macOS
+# O_NOFOLLOW_ANY (0x20000000) under the darwin spoof; Linux ignores that bit, so
+# the bundle's fs.open would follow symlinks. The patch keeps the Linux operand.
+assert_grep  "$CHUNK" 'cowork-nofollow-patched'        "nofollow marker present"
+refute_grep  "$CHUNK" '536870912'                      "nofollow: macOS O_NOFOLLOW_ANY constant removed"
+assert_grep  "$CHUNK" 'CLe=SLe;'                       "nofollow: flag is the Linux O_NOFOLLOW operand"
+cp "$CHUNK" "$TMP/nofollow-before.js"
+python3 "$REPO_ROOT/enable-cowork.py" "$CHUNK" >/dev/null 2>&1
+if cmp -s "$CHUNK" "$TMP/nofollow-before.js"; then pass "nofollow: second run changes nothing"; else fail "nofollow: second run changes nothing"; fi
+# Minified identifiers can start with `$` (validators already do, see the
+# header). A \w-only pattern skipped such a site and left O_NOFOLLOW_ANY active.
+DOLLAR_NOFOLLOW="$TMP/index.chunk-D0llarNf.js"
+printf 'var $Le=sa.O_NOFOLLOW??0,C$e=process.platform==="darwin"?536870912:$Le;\n' > "$DOLLAR_NOFOLLOW"
+python3 "$REPO_ROOT/enable-cowork.py" "$DOLLAR_NOFOLLOW" >/dev/null 2>&1
+assert_grep  "$DOLLAR_NOFOLLOW" 'cowork-nofollow-patched'   "nofollow (\$ names): marker present"
+refute_grep  "$DOLLAR_NOFOLLOW" '536870912'                 "nofollow (\$ names): macOS O_NOFOLLOW_ANY constant removed"
+assert_grep  "$DOLLAR_NOFOLLOW" 'C\$e=\$Le;'                "nofollow (\$ names): flag is the Linux O_NOFOLLOW operand"
 assert_parses "$CHUNK" "chunk parses after enable-cowork.py"
 
 # Exit-code contract that install.sh apply_patches relies on to log success
@@ -544,6 +563,8 @@ assert_grep "$BTCHUNK" 'startsWith\("file://"\)'                    "backtick: I
 refute_grep "$BTCHUNK" 'error:`Unsupported platform'                 "backtick: return-style platform gate neutralized"
 refute_grep "$BTCHUNK" 'net\|home'                                   "backtick: automount darwin branch removed"
 assert_grep "$BTCHUNK" 'let t=/\^\\/net'                              "backtick: automount /net branch survives"
+refute_grep "$BTCHUNK" '536870912'                                   "backtick: nofollow macOS constant removed"
+assert_grep "$BTCHUNK" 'CLe=SLe;'                                    "backtick: nofollow flag is the Linux operand"
 assert_parses "$BTCHUNK" "backtick: chunk parses after enable-cowork.py"
 
 # The fixture above is found via the exact `ke()` entry in KNOWN_PATTERNS, so it
