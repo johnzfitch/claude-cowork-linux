@@ -951,7 +951,6 @@ class SwiftAddonStub extends EventEmitter {
         try {
           const { execFile } = require('child_process');
           let revealDir = hostPath;
-          // Try nautilus first (GNOME), fall back to xdg-open
           let targetIsFile = false;
           try {
             const stats = fs.statSync(hostPath);
@@ -980,7 +979,16 @@ class SwiftAddonStub extends EventEmitter {
             }
           }
           if (targetIsFile) {
-            execFile('nautilus', ['--select', hostPath], (err) => {
+            // freedesktop FileManager1 works with Dolphin, Nautilus, Thunar, Nemo, etc.
+            // dbus-send splits array:string: at commas and pathToFileURL leaves
+            // them as-is, so encode them to keep the path one single item.
+            const itemUri = require('url').pathToFileURL(hostPath).href.replace(/,/g, '%2C');
+            execFile('dbus-send', [
+              '--session', '--dest=org.freedesktop.FileManager1',
+              '--type=method_call', '/org/freedesktop/FileManager1',
+              'org.freedesktop.FileManager1.ShowItems',
+              'array:string:' + itemUri, 'string:',
+            ], (err) => {
               if (err) {
                 execFile('xdg-open', [revealDir], () => {});
               }
