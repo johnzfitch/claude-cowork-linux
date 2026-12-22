@@ -108,6 +108,11 @@ if (_earlyApp) {
     // below reports "not hidden" to match.
     'hide',
     'show',
+    // NSApplication activation policy (@platform darwin). Reached unguarded by a
+    // hidden background launch (CLAUDE_DESKTOP_BACKGROUND_LAUNCH=hidden, which
+    // the bundle honours only behind its CDP-auth gate) and, on 19.x, by an
+    // --artifact-app-launch start (an artifact installed as an app).
+    'setActivationPolicy',
   ];
   for (const _m of _macOnlyAppMethods) {
     if (typeof _earlyApp[_m] !== 'function') {
@@ -126,6 +131,24 @@ if (_earlyApp) {
   // "TypeError: o.app.isHidden is not a function" from a BrowserWindow handler.
   if (typeof _earlyApp.isHidden !== 'function') {
     _earlyApp.isHidden = function() { return false; };
+  }
+
+  // isActive() (asar 19.x): "is this the frontmost app?" -- NSApplication's
+  // isActive, @platform darwin, absent on Linux. Read as a boolean (bring a
+  // stand-in window forward, boot focus tracking), seen as "TypeError:
+  // u.app.isActive is not a function" on the first window focus at launch. The Linux equivalent is
+  // "one of this app's windows has focus".
+  if (typeof _earlyApp.isActive !== 'function') {
+    _earlyApp.isActive = function() {
+      try {
+        const { BaseWindow, BrowserWindow } = require('electron');
+        const W = [BaseWindow, BrowserWindow].find(
+          (C) => C && typeof C.getFocusedWindow === 'function');
+        return !!(W && W.getFocusedWindow());
+      } catch (_) {
+        return false;
+      }
+    };
   }
 }
 
