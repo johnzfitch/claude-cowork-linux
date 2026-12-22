@@ -933,5 +933,506 @@ else
 fi
 
 # ---------------------------------------------------------------------------
+section "9. disclaimer wrap darwin-only (2.x workers)"
+# ---------------------------------------------------------------------------
+# 2.x asars route EVERY spawn through <dirname(resourcesPath)>/Helpers/disclaimer,
+# no longer only on darwin. frame-fix-wrapper.js makes that work in the main
+# process, but the utility/worker processes never load it, so git and the login
+# shell fail there with "Failed to spawn .../Helpers/disclaimer: ENOENT". The
+# pass restores the darwin-only gate on the path accessor (not removing the wrap
+# -- see section 4's #132 note). Workers live in subdirectories outside
+# INDEX_TARGETS, so the fixture puts one there. Builder and accessor shapes
+# are verbatim from 2.9939.2 (index.chunk-DzZc-q0x.js and file-index-worker);
+# the consumers are simplified, keeping only the wrap shape the pass requires
+# (`=ACC()){if(!` and `=ACC();return X?{cmd:`). Identifiers are rotated (one
+# containing `$`) and both literal styles covered.
+if grep -qF 'darwin-only' "$SHARED"; then
+  pass "patch-index.sh carries the disclaimer darwin-only pass"
+else
+  fail "patch-index.sh carries the disclaimer darwin-only pass"
+fi
+WBUILD="$TMP/wrap"
+mkdir -p "$WBUILD/file-index-worker"
+echo '"use strict";' > "$WBUILD/index.js"
+WMAIN="$WBUILD/index.chunk-Wr4pM41n.js"
+WWORK="$WBUILD/file-index-worker/fileIndexWorker.js"
+cat > "$WMAIN" <<'EOF'
+"use strict";
+var n={default:require("path")};
+function q$e(){{let e=n.default.dirname(process.resourcesPath);return n.default.join(e,"Helpers","disclaimer")}}function J$e(){return q$e()}
+function x(){return q$e()}
+function tUe(e,t,r=J$e()){if(!r)return{cmd:e.cmd,args:e.args,processGroupLeader:!1};return{cmd:r,args:[e.cmd,...e.args]}}
+EOF
+cat > "$WWORK" <<'EOF'
+"use strict";
+var d={default:require("path")};
+function J7(){{let e=d.default.dirname(process.resourcesPath);return d.default.join(e,`Helpers`,`disclaimer`)}}function Y7(){return J7()}
+function nUe(e){let t=Y7();return t?{cmd:t,args:[`--ports-only`,`--`,e.cmd,...e.args]}:e}
+EOF
+WOUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$WBUILD" ) 2>&1 )"
+assert_grep "$WMAIN" '"Helpers","disclaimer"\)\}\}function J\$e\(\)\{return process\.platform==="darwin"\?q\$e\(\):null\}' \
+            "main chunk accessor gated on darwin (double quotes, \$ identifier)"
+assert_grep "$WWORK" '`Helpers`,`disclaimer`\)\}\}function Y7\(\)\{return process\.platform==="darwin"\?J7\(\):null\}' \
+            "worker accessor in a subdirectory gated on darwin (backticks)"
+assert_grep "$WMAIN" 'function x\(\)\{return q\$e\(\)\}' "decoy: accessor-shaped call of the builder with no wrap consumer left untouched"
+refute_grep "$WMAIN" 'function x\(\)\{return process' "decoy not gated"
+assert_parses "$WMAIN" "main chunk parses after the disclaimer pass"
+assert_parses "$WWORK" "worker parses after the disclaimer pass"
+if grep -q 'Patching disclaimer wrap to darwin-only (file-index-worker/fileIndexWorker.js)' <<<"$WOUT"; then
+  pass "pass logs the worker file by its build-relative path"
+else
+  fail "pass logs the worker file by its build-relative path"
+fi
+if grep -q 'WARNING' <<<"$WOUT"; then
+  fail "no WARNING on the first run (got: $(grep WARNING <<<"$WOUT"))"
+else
+  pass "no WARNING on the first run"
+fi
+cp "$WMAIN" "$TMP/wrap-main-before"; cp "$WWORK" "$TMP/wrap-work-before"
+WOUT2="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$WBUILD" ) 2>&1 )"
+if cmp -s "$WMAIN" "$TMP/wrap-main-before" && cmp -s "$WWORK" "$TMP/wrap-work-before"; then
+  pass "second run leaves both files byte-identical"
+else
+  fail "second run changed a file"
+fi
+if grep -qE 'disclaimer|WARNING' <<<"$WOUT2"; then
+  fail "second run is silent about the disclaimer pass (already patched is not a miss)"
+else
+  pass "second run is silent about the disclaimer pass (already patched is not a miss)"
+fi
+# A tree with no accessor at all must warn when warn-on-miss is on, and not when off.
+NWBUILD="$TMP/wrap_none"
+mkdir -p "$NWBUILD"
+echo '"use strict";' > "$NWBUILD/index.js"
+# Capture first: under pipefail, `| grep -q` can SIGPIPE the producer and fail.
+NWOUT1="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$NWBUILD" ) 2>&1 )"
+NWOUT0="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; patch_index_apply_all "$NWBUILD" ) 2>&1 )"
+if grep -q 'WARNING: disclaimer wrap accessor not found' <<<"$NWOUT1"; then
+  pass "warns when no file carries the accessor"
+else
+  fail "warns when no file carries the accessor"
+fi
+if grep -q 'disclaimer wrap accessor not found' <<<"$NWOUT0"; then
+  fail "PATCH_INDEX_WARN_ON_MISS=0 silences the miss warning"
+else
+  pass "PATCH_INDEX_WARN_ON_MISS=0 silences the miss warning"
+fi
+
+# 19.x shape (19.39161.7): the accessor is no longer adjacent to the builder,
+# five workers carry only the builder, and index.pre.js plus every worker
+# install a ChildProcess.prototype.spawn hook configured with
+# `{helper:BUILDER(),bundle:...}` that would reroute script spawns through the
+# helper below frame-fix-wrapper's interception. Only disclaimer-pass output
+# is asserted on (other passes may warn about this minimal tree). Shapes
+# verbatim from index.pre.js (builder Be / accessor DR) and
+# pty-host/ptyHostWorker.js (builder v), identifiers rotated to contain `$`,
+# literals mixed.
+W19="$TMP/wrap19"
+mkdir -p "$W19/pty-host"
+echo '"use strict";' > "$W19/index.js"
+W19PRE="$W19/index.pre.js"
+W19PTY="$W19/pty-host/ptyHostWorker.js"
+cat > "$W19PRE" <<'EOF'
+"use strict";
+process.resourcesPath="/opt/electron/resources";
+var p$={default:require("path")};
+function B$e(){{let e=p$.default.dirname(process.resourcesPath);return p$.default.join(e,"Helpers",`disclaimer`)}}var Ve=[4277009102,4277009103];
+function K$e(e,t){globalThis.__helper=t.helper}
+function oth(){return "/x"}
+if(process.type===void 0)try{K$e({},{helper:B$e(),bundle:p$.default.resolve(process.resourcesPath,"../.."),isProgram:e=>!1})}catch{}
+K$e({},{helper:oth(),bundle:"/"});var keep=globalThis.__helper;
+K$e({},{helper:B$e(),bundle:p$.default.resolve(process.resourcesPath,"../..")});
+function sb(){return process.binding("spawn_sync")}
+function x(){return B$e()}
+function tr(e){return e&&e.process&&e.process.spawnfile===B$e()}
+var ER=80;function D$R(){return B$e()}var OR;
+function M$R(e,t,n=D$R()){if(!n)return{cmd:e.cmd,args:e.args};return{cmd:n,args:["--",e.cmd,...e.args]}}
+process.stdout.write(JSON.stringify({acc:D$R(),helper:globalThis.__helper,keep,direct:M$R({cmd:"git",args:["status"]}).cmd}));
+EOF
+cat > "$W19PTY" <<'EOF'
+"use strict";
+var c={default:require("path")};
+function v$(){{let e=c.default.dirname(process.resourcesPath);return c.default.join(e,`Helpers`,"disclaimer")}}var y=[4277009102];
+function w(e,t){globalThis.__h=t.helper}function sb(){return process.binding(`spawn_sync`)}
+try{w({},{helper:v$(),bundle:c.default.resolve(process.resourcesPath,"../..")})}catch{}
+EOF
+W19OUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$W19" ) 2>&1 )"
+assert_grep "$W19PRE" 'function D\$R\(\)\{return process\.platform==="darwin"\?B\$e\(\):null\}' \
+            "19.x non-adjacent accessor gated on darwin (\$ identifiers)"
+assert_grep "$W19PRE" 'function B\$e\(\)\{\{let e=p\$\.default\.dirname\(process\.resourcesPath\);return p\$\.default\.join\(e,"Helpers",`disclaimer`\)\}\}' \
+            "19.x double-brace builder itself left untouched"
+refute_grep "$W19PRE" '\{helper:B\$e\(\),bundle:' "19.x spawn hook helper no longer calls the builder (main)"
+assert_grep "$W19PRE" '\{helper:null,bundle:p\$\.default\.resolve' "19.x spawn hook helper nulled (main)"
+assert_grep "$W19PTY" '\{helper:null,bundle:c\.default\.resolve' "builder-only worker: spawn hook helper nulled"
+assert_grep "$W19PTY" 'function v\$\(\)\{\{let e=' "builder-only worker: builder left untouched"
+assert_grep "$W19PRE" '\{helper:oth\(\),bundle:' "decoy hook config with another function left untouched"
+assert_grep "$W19PRE" 'function x\(\)\{return B\$e\(\)\}' "decoy: accessor-shaped call of the builder with no wrap consumer left untouched"
+assert_grep "$W19PRE" 'spawnfile===B\$e\(\)' "other builder call sites left untouched"
+assert_parses "$W19PRE" "19.x main entry parses after the disclaimer pass"
+assert_parses "$W19PTY" "19.x builder-only worker parses after the disclaimer pass"
+if [[ "$HAVE_NODE" -eq 1 ]] && [[ "$(node -p process.platform)" == darwin ]]; then
+  skip "off darwin runtime check (this host is darwin: the accessor keeps the wrap here by design)"
+elif [[ "$HAVE_NODE" -eq 1 ]]; then
+  W19RUN="$(node "$W19PRE" 2>&1)"
+  if [[ "$W19RUN" == '{"acc":null,"helper":null,"keep":"/x","direct":"git"}' ]]; then
+    pass "off darwin the accessor and the hook helper are null and the caller spawns directly"
+  else
+    fail "off darwin the accessor and the hook helper are null and the caller spawns directly (got: $W19RUN)"
+  fi
+else
+  skip "off darwin runtime check (node not installed)"
+fi
+if grep -q 'Patching disclaimer wrap to darwin-only (index.pre.js)' <<<"$W19OUT" &&
+   grep -q 'Patching disclaimer spawn hook off (pty-host/ptyHostWorker.js)' <<<"$W19OUT" &&
+   grep -q 'disclaimer pass: 2 file(s) rewritten, 1 accessor(s), 3 spawn hook(s)' <<<"$W19OUT"; then
+  pass "19.x run logs both files and the counts"
+else
+  fail "19.x run logs both files and the counts (got: $(grep -i disclaimer <<<"$W19OUT"))"
+fi
+if grep -qE 'WARNING.*disclaimer' <<<"$W19OUT"; then
+  fail "no disclaimer WARNING on the 19.x first run (got: $(grep WARNING <<<"$W19OUT"))"
+else
+  pass "no disclaimer WARNING on the 19.x first run"
+fi
+cp "$W19PRE" "$TMP/w19-pre-before"; cp "$W19PTY" "$TMP/w19-pty-before"
+W19OUT2="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$W19" ) 2>&1 )"
+if cmp -s "$W19PRE" "$TMP/w19-pre-before" && cmp -s "$W19PTY" "$TMP/w19-pty-before"; then
+  pass "19.x second run leaves both files byte-identical"
+else
+  fail "19.x second run changed a file"
+fi
+if grep -q 'disclaimer' <<<"$W19OUT2"; then
+  fail "19.x second run is silent (non-adjacent accessor recognised as already patched)"
+else
+  pass "19.x second run is silent (non-adjacent accessor recognised as already patched)"
+fi
+# Two candidate accessors of one builder: ambiguous, so refuse and warn.
+WAMB="$TMP/wrap_amb"
+mkdir -p "$WAMB"
+echo '"use strict";' > "$WAMB/index.js"
+cat > "$WAMB/index.pre.js" <<'EOF'
+"use strict";
+var p={default:require("path")};
+function g(){{let e=p.default.dirname(process.resourcesPath);return p.default.join(e,"Helpers","disclaimer")}}
+function a(){return g()}function b(){return g()}
+function c(e,t=a()){if(!t)return e;return{cmd:t}}function d(e){let t=b();return t?{cmd:t,args:[e]}:e}
+EOF
+cp "$WAMB/index.pre.js" "$TMP/wamb-before"
+WAMBOUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$WAMB" ) 2>&1 )"
+if cmp -s "$WAMB/index.pre.js" "$TMP/wamb-before" && grep -q 'candidate accessors of disclaimer builder g() -- ambiguous' <<<"$WAMBOUT"; then
+  pass "two candidate accessors: file left unchanged with a WARNING"
+else
+  fail "two candidate accessors: file left unchanged with a WARNING"
+fi
+
+# A lone accessor-shaped function that calls a SHADOWING local of the
+# builder's name is not the accessor: it has no wrap consumer. Builder names
+# are one or two letters (19.x's fileIndexWorker builder is `m`), so this is
+# the realistic false positive. The file must come out unchanged and still
+# answer 42.
+WSH="$TMP/wrap_shadow"
+mkdir -p "$WSH/file-index-worker"
+echo '"use strict";' > "$WSH/index.js"
+WSHF="$WSH/file-index-worker/fileIndexWorker.js"
+cat > "$WSHF" <<'EOF'
+"use strict";
+var d={default:require("path")};
+function m(){{let e=d.default.dirname(process.resourcesPath);return d.default.join(e,"Helpers","disclaimer")}}
+function outer(){function m(){return 42}function get(){return m()}return get()}
+process.stdout.write(String(outer()));
+EOF
+cp "$WSHF" "$TMP/wsh-before"
+( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$WSH" ) >/dev/null 2>&1
+if cmp -s "$WSHF" "$TMP/wsh-before"; then
+  pass "sole accessor-shaped call of a shadowing local (no wrap consumer) left unchanged"
+else
+  fail "sole accessor-shaped call of a shadowing local (no wrap consumer) left unchanged (got: $(grep -o 'function get.\{0,60\}' "$WSHF"))"
+fi
+if [[ "$HAVE_NODE" -eq 1 ]]; then
+  WSHRUN="$(node "$WSHF" 2>&1)"
+  if [[ "$WSHRUN" == 42 ]]; then
+    pass "the shadowing local still answers 42 after the pass"
+  else
+    fail "the shadowing local still answers 42 after the pass (got: $WSHRUN)"
+  fi
+else
+  skip "the shadowing local still answers 42 after the pass (node not installed)"
+fi
+
+# A file that carries the builder and the spawn_sync hook but whose hook
+# config no longer has the {helper:BUILDER(),bundle: shape must warn: the
+# accessor rewrite alone would otherwise report success while the 19.x hook
+# keeps rerouting script spawns.
+WHM="$TMP/wrap_hookmiss"
+mkdir -p "$WHM/pty-host"
+echo '"use strict";' > "$WHM/index.js"
+WHMF="$WHM/pty-host/ptyHostWorker.js"
+cat > "$WHMF" <<'EOF'
+"use strict";
+var c={default:require("path")};
+function v(){{let e=c.default.dirname(process.resourcesPath);return c.default.join(e,"Helpers","disclaimer")}}
+function w(e,t){let s=process.binding("spawn_sync");return [s,t.helper]}
+try{w({},{bundle:c.default.resolve(process.resourcesPath,"../.."),helper:v()})}catch{}
+EOF
+WHMOUT1="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$WHM" ) 2>&1 )"
+WHMOUT0="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; patch_index_apply_all "$WHM" ) 2>&1 )"
+if grep -q "WARNING: $WHMF: disclaimer builder and spawn_sync hook present but no" <<<"$WHMOUT1"; then
+  pass "spawn hook config in another shape: WARNING names the file"
+else
+  fail "spawn hook config in another shape: WARNING names the file (got: $(grep -i warning <<<"$WHMOUT1"))"
+fi
+if grep -q 'spawn_sync hook present' <<<"$WHMOUT0"; then
+  fail "PATCH_INDEX_WARN_ON_MISS=0 silences the spawn hook miss warning"
+else
+  pass "PATCH_INDEX_WARN_ON_MISS=0 silences the spawn hook miss warning"
+fi
+if grep -q 'spawn_sync hook present' <<<"$W19OUT$W19OUT2"; then
+  fail "no spawn hook miss warning on the 19.x fixtures (hook nulled / already nulled)"
+else
+  pass "no spawn hook miss warning on the 19.x fixtures (hook nulled / already nulled)"
+fi
+
+# A rewrite that fails node --check is dropped with a WARNING; under
+# PATCH_INDEX_STRICT_SYNTAX=1 it must also fail patch_index_apply_all, as
+# patch_index_verify_syntax does. The file is a worker (outside
+# INDEX_TARGETS, so verify_syntax never sees it), and the accessor plus its
+# consumer sit inside a string literal, so the inserted "darwin" breaks it.
+WST="$TMP/wrap_strict"
+mkdir -p "$WST/heavy-work-worker"
+echo '"use strict";' > "$WST/index.js"
+WSTF="$WST/heavy-work-worker/heavyWorkWorker.js"
+cat > "$WSTF" <<'EOF'
+"use strict";
+var d={default:require("path")};
+function m(){{let e=d.default.dirname(process.resourcesPath);return d.default.join(e,"Helpers","disclaimer")}}
+var s="function A(){return m()}let t=A();return t?{cmd:t}:e";
+EOF
+cp "$WSTF" "$TMP/wst-before"
+WSTOUT1="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; PATCH_INDEX_STRICT_SYNTAX=1; patch_index_apply_all "$WST" ) 2>&1 )"; WSTRC1=$?
+WSTOUT0="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; PATCH_INDEX_STRICT_SYNTAX=0; patch_index_apply_all "$WST" ) 2>&1 )"; WSTRC0=$?
+if [[ "$WSTRC1" -ne 0 ]] && cmp -s "$WSTF" "$TMP/wst-before" && grep -q 'fails node --check after the disclaimer wrap patch' <<<"$WSTOUT1"; then
+  pass "strict mode: a disclaimer rewrite that fails node --check fails patch_index_apply_all"
+else
+  fail "strict mode: a disclaimer rewrite that fails node --check fails patch_index_apply_all (rc=$WSTRC1)"
+fi
+if [[ "$WSTRC0" -eq 0 ]] && cmp -s "$WSTF" "$TMP/wst-before" && grep -q 'fails node --check after the disclaimer wrap patch' <<<"$WSTOUT0"; then
+  pass "default mode: the same failure warns, leaves the file, and returns 0"
+else
+  fail "default mode: the same failure warns, leaves the file, and returns 0 (rc=$WSTRC0)"
+fi
+
+# One file that cannot be written must not abort the pass for the others.
+if [[ "$(id -u)" -eq 0 ]]; then
+  skip "an unwritable file is skipped with a WARNING, the rest still patched (root writes through 0444)"
+else
+  WRO="$TMP/wrap_readonly"
+  mkdir -p "$WRO/a-worker" "$WRO/b-worker"
+  echo '"use strict";' > "$WRO/index.js"
+  for _w in a b; do
+    cat > "$WRO/$_w-worker/w.js" <<'EOF'
+"use strict";
+var d={default:require("path")};
+function g(){{let e=d.default.dirname(process.resourcesPath);return d.default.join(e,"Helpers","disclaimer")}}function k(){return g()}
+function s(e){let t=k();return t?{cmd:t,args:["--ports-only","--",e.cmd]}:e}
+EOF
+  done
+  chmod 0444 "$WRO/a-worker/w.js"
+  WROOUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$WRO" ) 2>&1 )"
+  chmod 0644 "$WRO/a-worker/w.js"
+  if grep -q "WARNING: $WRO/a-worker/w.js: disclaimer pass skipped this file" <<<"$WROOUT" &&
+     grep -q 'function k(){return process.platform==="darwin"?g():null}' "$WRO/b-worker/w.js"; then
+    pass "an unwritable file is skipped with a WARNING, the rest still patched"
+  else
+    fail "an unwritable file is skipped with a WARNING, the rest still patched (got: $(grep -iE 'warning|error' <<<"$WROOUT" | head -3))"
+  fi
+fi
+
+# The rewrite is checked in a temp file OUTSIDE the build tree, so the pass
+# needs no write access to the file's directory (and a killed run leaves no
+# stray .js there to be packed into the asar).
+if [[ "$(id -u)" -eq 0 ]]; then
+  skip "rewrite checked outside the build tree: works in a read-only directory (root ignores 0555)"
+else
+  WRD="$TMP/wrap_rodir"
+  mkdir -p "$WRD/heavy-work-worker"
+  echo '"use strict";' > "$WRD/index.js"
+  cat > "$WRD/heavy-work-worker/w.js" <<'EOF'
+"use strict";
+var d={default:require("path")};
+function g(){{let e=d.default.dirname(process.resourcesPath);return d.default.join(e,"Helpers","disclaimer")}}function k(){return g()}
+function s(e){let t=k();return t?{cmd:t,args:["--ports-only","--",e.cmd]}:e}
+EOF
+  chmod 0555 "$WRD/heavy-work-worker"
+  WRDOUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$WRD" ) 2>&1 )"
+  WRDLS="$(ls -A "$WRD/heavy-work-worker")"
+  chmod 0755 "$WRD/heavy-work-worker"
+  if grep -q 'function k(){return process.platform==="darwin"?g():null}' "$WRD/heavy-work-worker/w.js" && [[ "$WRDLS" == w.js ]]; then
+    pass "rewrite checked outside the build tree: works in a read-only directory, nothing left beside the file"
+  else
+    fail "rewrite checked outside the build tree: works in a read-only directory, nothing left beside the file (dir: $WRDLS; $(grep -iE 'warning|error' <<<"$WRDOUT" | head -2))"
+  fi
+fi
+
+# Without node the pass cannot run. The warning must name what that leaves
+# broken (19.x's main-process spawn hook, too), and stay quiet on a tree the
+# pass already rewrote, so a patched install does not warn on every launch.
+# PATH holds only the tools patch_index_apply_all needs, without node.
+NONODE="$TMP/nonode-bin"
+mkdir -p "$NONODE"
+for _t in find grep sort sed cp mv rm mktemp cat; do
+  _p="$(command -v "$_t")" && ln -s "$_p" "$NONODE/$_t"
+done
+NNU="$TMP/wrap_nonode_unpatched"
+mkdir -p "$NNU/pty-host"
+echo '"use strict";' > "$NNU/index.js"
+cp "$TMP/w19-pty-before" "$NNU/pty-host/ptyHostWorker.js" 2>/dev/null
+sed -i 's/{helper:null,bundle:/{helper:v$(),bundle:/' "$NNU/pty-host/ptyHostWorker.js"
+NNUOUT="$( ( source "$SHARED"; PATH="$NONODE"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$NNU" ) 2>&1 )"
+NNPOUT="$( ( source "$SHARED"; PATH="$NONODE"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$W19" ) 2>&1 )"
+if grep -q 'WARNING: node not found -- disclaimer pass skipped.*main-process spawn hook stays active' <<<"$NNUOUT"; then
+  pass "without node: an unpatched tree warns, naming the 19.x main-process spawn hook"
+else
+  fail "without node: an unpatched tree warns, naming the 19.x main-process spawn hook (got: $(grep -i 'node not found' <<<"$NNUOUT"))"
+fi
+if grep -q 'node not found' <<<"$NNPOUT"; then
+  fail "without node: an already-patched tree does not warn"
+else
+  pass "without node: an already-patched tree does not warn"
+fi
+
+# ---------------------------------------------------------------------------
+section "10. claude-ui:// origin validators -> packaged semantics (19.x+)"
+# ---------------------------------------------------------------------------
+# Internal windows load claude-ui://bundle/...; two main-process validators
+# accept that origin only when app.isPackaged===!0 and accept any localhost
+# page when isPackaged===!1. This launcher runs unpackaged, so the pass drops
+# the isPackaged condition from the claude-ui clause and the localhost clause
+# entirely. Shapes verbatim from 19.39161.7 (jMe in the gate chunk, the
+# LocalExecConsent validator `h`), identifiers rotated; the fixture is
+# runnable, so the test checks the validators' answers, not just the text.
+if grep -qF 'cowork-claude-ui-origin-patched' "$SHARED"; then
+  pass "patch-index.sh carries the claude-ui origin pass"
+else
+  fail "patch-index.sh carries the claude-ui origin pass"
+fi
+CBUILD="$TMP/claudeui"
+mkdir -p "$CBUILD"
+echo '"use strict";' > "$CBUILD/index.js"
+CCHUNK="$CBUILD/index.chunk-Cu1ui0ri.js"
+cat > "$CCHUNK" <<'EOF'
+"use strict";
+var u$={app:{isPackaged:false}};
+function j$e(e){if(!e.senderFrame||!e.senderFrame.url)return!1;let t;try{t=new URL(e.senderFrame.url)}catch{return!1}return e.senderFrame?.parent===null&&(t.hostname==="localhost"&&u$.app.isPackaged===!1||(t.origin==="null"||t.origin===null?`${t.protocol}//${t.host}`:t.origin)==="claude-ui://bundle"&&u$.app.isPackaged===!0||(t.origin==="null"||t.origin===null?`${t.protocol}//${t.host}`:t.origin)==="app://localhost")}
+function h(e){let t=new URL(e.senderFrame.url);return e.senderFrame?.parent===null&&(t.hostname===`localhost`&&u$.app.isPackaged===!1||(t.origin==="null"||t.origin===null?`${t.protocol}//${t.host}`:t.origin)===`claude-ui://bundle`&&u$.app.isPackaged===!0)}
+var decoy=u$.app.isPackaged===!0;
+const f=(url,parent=null)=>({senderFrame:{url,parent}});
+process.stdout.write(JSON.stringify([j$e(f("claude-ui://bundle/about/a.html")),j$e(f("http://localhost:3000/")),j$e(f("claude-ui://bundle/x",{})),j$e(f("https://evil.example/")),h(f("claude-ui://bundle/c.html")),h(f("http://localhost/"))]));
+EOF
+COUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$CBUILD" ) 2>&1 )"
+refute_grep "$CCHUNK" 'claude-ui://bundle.&&[A-Za-z0-9_$]+\.app\.isPackaged' "claude-ui clauses no longer depend on isPackaged (both quote styles)"
+refute_grep "$CCHUNK" 'hostname===.localhost.&&' "localhost dev-mode clauses removed"
+assert_grep "$CCHUNK" 'var decoy=u\$\.app\.isPackaged===!0' "unrelated isPackaged test left untouched"
+assert_grep "$CCHUNK" 'cowork-claude-ui-origin-patched' "marker appended"
+assert_parses "$CCHUNK" "chunk parses after the claude-ui origin pass"
+if command -v node >/dev/null 2>&1; then
+  CRES="$(node "$CCHUNK" 2>/dev/null)"
+  if [ "$CRES" = '[true,false,false,false,true,false]' ]; then
+    pass "validators: claude-ui top frame allowed; localhost, subframe, foreign origin refused"
+  else
+    fail "validators: claude-ui top frame allowed; localhost, subframe, foreign origin refused (got $CRES)"
+  fi
+else
+  skip "validators answer correctly (node not found)"
+fi
+if echo "$COUT" | grep -q 'isPackaged validator not found'; then
+  fail "no miss WARNING when the pass applied"
+else
+  pass "no miss WARNING when the pass applied"
+fi
+CSUM="$(md5sum "$CCHUNK")"
+COUT2="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$CBUILD" ) 2>&1 )"
+if [ "$CSUM" = "$(md5sum "$CCHUNK")" ] && ! echo "$COUT2" | grep -qE 'claude-ui'; then
+  pass "re-run is a silent no-op"
+else
+  fail "re-run is a silent no-op"
+fi
+CMISS="$TMP/claudeui-miss"; mkdir -p "$CMISS"
+echo '"use strict";var x="claude-ui://bundle";' > "$CMISS/index.chunk-M1ss.js"
+CMOUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$CMISS" ) 2>&1 )"
+if echo "$CMOUT" | grep -q 'claude-ui:// isPackaged validator not found'; then
+  pass "warns when the scheme is present but no validator matched"
+else
+  fail "warns when the scheme is present but no validator matched"
+fi
+
+# The localhost clause's receiver can be a member chain (a.b.hostname). A
+# class without `.` starts the match at the last identifier and leaves `a.!1`,
+# which fails node --check, so the whole file was restored and the
+# claude-ui clause stayed unpatched too.
+CDOT="$TMP/claudeui-dotted"
+mkdir -p "$CDOT"
+echo '"use strict";' > "$CDOT/index.js"
+CDOTF="$CDOT/index.chunk-D0tted0k.js"
+cat > "$CDOTF" <<'EOF'
+"use strict";
+var u$={app:{isPackaged:false}};
+function v(e){let r={u:new URL(e.senderFrame.url)};return e.senderFrame?.parent===null&&(r.u.hostname==="localhost"&&u$.app.isPackaged===!1||`${r.u.protocol}//${r.u.host}`==="claude-ui://bundle"&&u$.app.isPackaged===!0)}
+const f=url=>({senderFrame:{url,parent:null}});
+process.stdout.write(JSON.stringify([v(f("claude-ui://bundle/a.html")),v(f("http://localhost/"))]));
+EOF
+CDOTOUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$CDOT" ) 2>&1 )"
+refute_grep "$CDOTF" 'hostname===.localhost.' "dotted receiver: localhost clause removed whole"
+refute_grep "$CDOTF" '[A-Za-z0-9_$]\.!1' "dotted receiver: no member access left dangling on !1"
+refute_grep "$CDOTF" 'claude-ui://bundle.&&' "dotted receiver: claude-ui clause patched in the same file"
+if grep -q 'claude-ui origin patch -- restored' <<<"$CDOTOUT"; then
+  fail "dotted receiver: rewrite parses (no restore)"
+else
+  pass "dotted receiver: rewrite parses (no restore)"
+fi
+if [[ "$HAVE_NODE" -eq 1 ]]; then
+  CDOTRES="$(node "$CDOTF" 2>/dev/null)"
+  if [[ "$CDOTRES" == '[true,false]' ]]; then
+    pass "dotted receiver: claude-ui allowed, localhost refused"
+  else
+    fail "dotted receiver: claude-ui allowed, localhost refused (got $CDOTRES)"
+  fi
+else
+  skip "dotted receiver: claude-ui allowed, localhost refused (node not installed)"
+fi
+
+# A claude-ui rewrite that fails node --check is restored; under
+# PATCH_INDEX_STRICT_SYNTAX=1 it must also fail patch_index_apply_all. The
+# restored file parses, so patch_index_verify_syntax alone would pass it.
+# `new X.hostname===...` parses before the rewrite and is `new !1` after it.
+CSTR="$TMP/claudeui-strict"
+mkdir -p "$CSTR"
+echo '"use strict";' > "$CSTR/index.js"
+CSTRF="$CSTR/index.chunk-Str1ct00.js"
+cat > "$CSTRF" <<'EOF'
+"use strict";
+var u={app:{isPackaged:false}};
+function h(t){return t==="claude-ui://bundle"&&u.app.isPackaged===!0}
+function z(t){return new t.hostname==="localhost"&&u.app.isPackaged===!1}
+EOF
+cp "$CSTRF" "$TMP/cstr-before"
+CSTROUT1="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; PATCH_INDEX_STRICT_SYNTAX=1; patch_index_apply_all "$CSTR" ) 2>&1 )"; CSTRRC1=$?
+CSTROUT0="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; PATCH_INDEX_STRICT_SYNTAX=0; patch_index_apply_all "$CSTR" ) 2>&1 )"; CSTRRC0=$?
+if [[ "$CSTRRC1" -ne 0 ]] && cmp -s "$CSTRF" "$TMP/cstr-before" && grep -q 'fails node --check after the claude-ui origin patch -- restored' <<<"$CSTROUT1"; then
+  pass "strict mode: a claude-ui rewrite that fails node --check is restored and fails patch_index_apply_all"
+else
+  fail "strict mode: a claude-ui rewrite that fails node --check is restored and fails patch_index_apply_all (rc=$CSTRRC1)"
+fi
+if [[ "$CSTRRC0" -eq 0 ]] && cmp -s "$CSTRF" "$TMP/cstr-before"; then
+  pass "default mode: the same failure is restored and returns 0"
+else
+  fail "default mode: the same failure is restored and returns 0 (rc=$CSTRRC0)"
+fi
+if find "$CSTR" -name '*cowork-cu-bak*' | grep -q .; then
+  fail "no claude-ui backup file left in the build tree"
+else
+  pass "no claude-ui backup file left in the build tree"
+fi
+
+# ---------------------------------------------------------------------------
 echo -e "\n${BOLD}Summary:${NC} ${GREEN}${PASS} passed${NC}, ${RED}${FAIL} failed${NC}, ${YELLOW}${SKIP} skipped${NC}"
 [[ "$FAIL" -eq 0 ]]
