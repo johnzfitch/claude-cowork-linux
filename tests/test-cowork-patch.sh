@@ -1142,6 +1142,20 @@ else
   skip "dotted receiver: claude-ui allowed, localhost refused (node not installed)"
 fi
 
+# 19.x chunks use `using`, which Node 22 rejects with or without the rewrite.
+# Restoring those left the validator unpatched on the Node we ask for. A
+# syntax no Node accepts stands in for it.
+CNEW="$TMP/claudeui-newer-syntax"
+mkdir -p "$CNEW"
+echo '"use strict";' > "$CNEW/index.js"
+cat > "$CNEW/index.chunk-N3wer000.js" <<'EOF'
+"use strict";
+function h(t){return t==="claude-ui://bundle"&&u.app.isPackaged===!0}
+function n(){syntax from the future;}
+EOF
+( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; patch_index_apply_all "$CNEW" ) >/dev/null 2>&1
+refute_grep "$CNEW/index.chunk-N3wer000.js" 'isPackaged' "a chunk this node cannot parse anyway is still patched"
+
 # A claude-ui rewrite that fails node --check is restored; under
 # PATCH_INDEX_STRICT_SYNTAX=1 it must also fail patch_index_apply_all. The
 # restored file parses, so patch_index_verify_syntax alone would pass it.

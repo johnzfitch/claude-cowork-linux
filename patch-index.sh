@@ -270,7 +270,10 @@ patch_index_apply_all() {
       -e 's/[A-Za-z0-9_$.]+\.hostname===["`]localhost["`]&&[A-Za-z0-9_$]+\.app\.isPackaged===!1/!1/g' \
       "$_cu_file"
     printf '\n/*cowork-claude-ui-origin-patched*/\n' >> "$_cu_file"
-    if command -v node >/dev/null 2>&1 && ! node --check "$_cu_file" 2>/dev/null; then
+    # 19.x chunks use syntax (`using`) that Node 22 rejects before any patch, so
+    # a failure only counts against the rewrite if the original parsed.
+    if command -v node >/dev/null 2>&1 && ! node --check "$_cu_file" 2>/dev/null &&
+       node --check - < "$_cu_bak" 2>/dev/null; then
       echo "WARNING: $_cu_file fails node --check after the claude-ui origin patch -- restored" >&2
       cp -p "$_cu_bak" "$_cu_file"
       _syntax_bad=1
