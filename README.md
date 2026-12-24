@@ -8,7 +8,7 @@
 <br>
 
 ![Platform](https://img.shields.io/badge/platform-Linux%20x86__64-blue?style=flat-square)
-![Version](https://img.shields.io/badge/version-v5.3.0-brightgreen?style=flat-square)
+![Version](https://img.shields.io/badge/version-v5.4.0-brightgreen?style=flat-square)
 ![Tested](https://img.shields.io/badge/tested-Arch%20Linux-1793D1?style=flat-square&logo=archlinux&logoColor=white)
 ![Status](https://img.shields.io/badge/status-Working-success?style=flat-square)
 ![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)
@@ -47,7 +47,7 @@ Claude Cowork is the Claude Desktop mode that works inside a folder you point it
 - **Unofficial research preview.** Reverse-engineered; a Claude Desktop update can break it. [COMPAT.md][compat] records which Desktop builds are known good.
 - **Linux x86_64.** Wayland is auto-detected via `$WAYLAND_DISPLAY` / `$XDG_SESSION_TYPE` (Electron Ozone backend).
 - **Access.** Requires a Claude account with Cowork access. No macOS machine is needed &mdash; the installer fetches the macOS build and unpacks it.
-- **Tests.** 599 `node:test` cases across 36 files (IPC, path translation, containment, credential handling, session persistence), plus seven shell suites covering the patch passes, compat pins, launcher stub sync, launcher flags, installer static checks, the installer's staged extract-and-swap, and the AUR package's disclaimer wrapper and icon. CI runs all of them on every push and pull request.
+- **Tests.** 869 `node:test` cases across 50 files (IPC, path translation, containment, credential handling, session persistence), plus nine shell suites covering the patch passes, compat pins, launcher stub sync, launcher flags, installer static checks, the installer's staged extract-and-swap, its check that npm's tools run, `--doctor`, and the AUR package's disclaimer wrapper and icon. CI runs all of them on every push and pull request.
 
 ---
 
@@ -322,8 +322,8 @@ claude-cowork-linux/
 │   ├── cowork/                         # orchestration layer (33 modules + plugin shim)
 │   └── frame-fix/                      # entry, wrapper (spoofing, API stubs), OAuth forwarder
 ├── tests/
-│   ├── node/current-path/              # 36 node:test files, 599 cases
-│   ├── test-*.sh                       # seven shell suites (patches, pins, sync, flags, install, swap, PKGBUILD)
+│   ├── node/current-path/              # 50 node:test files, 869 cases
+│   ├── test-*.sh                       # nine shell suites (patches, pins, sync, flags, install, swap, npm, doctor, PKGBUILD)
 │   └── Dockerfile.test                 # Arch container for full install runs
 ├── config/hyprland/claude.conf         # optional Hyprland window rules
 ├── docs/                               # FAQ, extensions, safeStorage tokens, OAuth compliance audit
