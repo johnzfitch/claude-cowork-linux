@@ -1450,6 +1450,56 @@ function gracefulQuit(reason) {
   }
 }
 
+// True when the user still has a window of this app besides `win`. Not every
+// visible window counts, or closing the last real one would leave the app
+// running with nothing to close:
+//  - hidden windows: the asar hides its main window instead of closing it, and
+//    keeps others (Quick Entry) around unseen;
+//  - unfocusable windows: click-through overlays (glow, dictation pill);
+//  - children of `win`, which mean nothing once their parent is gone.
+function hasOtherOpenWindow(win, BrowserWindow) {
+  let windows;
+  try { windows = BrowserWindow.getAllWindows(); } catch (_) { return false; }
+  return windows.some((other) => {
+    try {
+      if (other === win || other.isDestroyed()) return false;
+      if (!other.isVisible() && !other.isMinimized()) return false;
+      if (typeof other.isFocusable === 'function' && !other.isFocusable()) return false;
+      for (let p = other.getParentWindow(); p; p = p.getParentWindow()) {
+        if (p === win) return false;
+      }
+      return true;
+    } catch (_) {
+      return false;
+    }
+  });
+}
+
+// Quit when the user closes their last window, and only then. The asar closes
+// a session popout when it is docked back into the main window; quitting on
+// that close killed the app before it could drop the popout from
+// session-popouts.json, so the popout came back on every launch (#226).
+function quitOnLastWindowClose(win, BrowserWindow) {
+  let closeSeen = false;
+  const quitIfLast = () => {
+    if (!shuttingDown && !hasOtherOpenWindow(win, BrowserWindow)) gracefulQuit('Last window closed');
+  };
+  // prependListener so we fire before the asar's handler.
+  win.prependListener('close', () => {
+    if (REAL_PLATFORM !== 'linux' || shuttingDown) return;
+    closeSeen = true;
+    // Deferred so the close event chain finishes without hitting "Object has
+    // been destroyed" in downstream handlers, and so the main window counts
+    // the way the asar leaves it: hidden by its own close, or shown again for
+    // a popout being docked.
+    setImmediate(quitIfLast);
+  });
+  // Two windows closed together (a taskbar's "close all") can each still see
+  // the other above. Whichever goes last sees none. window-all-closed does not
+  // cover this: the asar's hidden windows keep it from firing.
+  win.once('closed', () => { if (closeSeen) setImmediate(quitIfLast); });
+}
+
 // window-all-closed: registered early so it fires before the asar's
 // handler (which short-circuits on "darwin" and never quits)
 registerElectronAppListener(null, 'window-all-closed', () => {
@@ -1792,8 +1842,8 @@ Module.prototype.require = function(id) {
 
     // Patch BrowserWindow to stub macOS-only methods and handle close events
     // The asar's close handler does `if (isMac()) return;` which swallows
-    // close events since we spoof darwin. We prepend a listener that forces
-    // app.quit() so killactive/WM close works on all Linux DEs.
+    // close events since we spoof darwin. We prepend a listener that quits on
+    // the last window, so killactive/WM close works on all Linux DEs.
     let _closePatched = new WeakSet();
     let _sendPatched = new WeakSet();
 
@@ -1807,15 +1857,7 @@ Module.prototype.require = function(id) {
           // no-op on Linux
         };
       }
-      // Use prependListener so we fire before the asar's handler
-      win.prependListener('close', (event) => {
-        if (REAL_PLATFORM === 'linux' && !shuttingDown) {
-          console.log('[Shutdown] Window close on Linux — scheduling exit');
-          // Defer exit so the close event chain finishes without
-          // hitting "Object has been destroyed" in downstream handlers
-          setImmediate(() => gracefulQuit('Window closed'));
-        }
-      });
+      quitOnLastWindowClose(win, module.BrowserWindow);
     }
 
     // MCP reconnect dedup: suppress auto-reconnect sends that overlap with
