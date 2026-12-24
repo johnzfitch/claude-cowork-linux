@@ -78,6 +78,15 @@ Note the `PKGBUILD` is separate: its `source=()` clones this repo by URL, so
 AUR path against your branch, point `source=` at your fork first -- otherwise a
 bug you have already fixed will still reproduce in `build()`.
 
+After a Claude Desktop update, run
+`node tests/tools/asar-stub-audit.cjs <install>/linux-app-extracted/.vite/build`.
+It lists add-on members the new bundle calls that the stubs neither implement
+nor list in `absent.json` (deliberately absent, with a reason) or
+`tests/tools/asar-stub-audit-ignore.json` (not add-on members). Exit 0 means
+every member the audit can see is accounted for. It reads only the top-level
+`.js` files of that folder, not the worker folders beside them, and it does not
+re-check the reasons in `absent.json`; review those by hand.
+
 ## What's Most Useful
 
 - Distro-specific fixes (package names, binary paths, keyring providers)
@@ -195,6 +204,7 @@ Changes to these files require extra care and a note in your PR explaining the s
 - `stubs/cowork/process_manager.js` -- process spawning
 - `stubs/@ant/claude-native/safe_fs.js` -- `*Beneath` containment (pinned-parent anchoring, `O_NOFOLLOW`)
 - `stubs/cowork/exec_capability_registry.js` -- `resolveDisclaimerCommand()`, the only exec admission point
+- `stubs/cowork/spawn_gate.js`, `worker_entry.js` -- where the bundle's wrapped spawns meet that registry, in the main process and in the workers
 - `PKGBUILD` -- the root-owned `Helpers/disclaimer` script, which must stay fail-closed
 
 If your change affects credential handling, verify it against [OAUTH-COMPLIANCE.md](docs/OAUTH-COMPLIANCE.md).

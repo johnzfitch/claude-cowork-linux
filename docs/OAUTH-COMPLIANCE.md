@@ -177,9 +177,8 @@ outside `sessions_api.js`. `postEvents` is called only by
 in memory and never sent by this layer.
 
 **If it is ever wired up**: that would be this layer calling Anthropic's API with the user's
-OAuth token, which the policy above does not permit; and because `curl` receives the header
-as a command-line argument, the token would be visible in the process list for the duration
-of each request.
+OAuth token, which the policy above does not permit. (`curl` reads the header from its
+standard input, so at least the token would not be visible in the process list.)
 
 ---
 
@@ -351,9 +350,9 @@ about which identity a Linux Cowork session uses.
 |-----------|-----------|---------|
 | `stubs/@ant/claude-swift/js/index.js` | **Our code** | VM emulation for Linux (process spawn, path translation) |
 | `stubs/@ant/claude-native/index.js`, `safe_fs.js` | **Our code** | Platform shims (notifications, keyboard, `AuthRequest`, safe-fs) |
-| `stubs/cowork/*.js` (29 modules) and `cowork-plugin-shim.sh` | **Our code** | Session orchestration, IPC overrides, env filtering, credential classification, exec allowlisting |
-| `stubs/frame-fix/*.js` | **Our code** | Electron entry wrapper: platform spoofing, window fixes, spawn interception, `claude://` forwarding |
-| Main-process bundle (`linux-app-extracted/.vite/build/index.js` and its `index*.chunk-*.js` files) | **Anthropic's code, patched** | `patch-index.sh`: 11 sed passes (macOS titlebar options ×2, file:// preload origin check, `--effort xhigh`→`max`, Handoff API ×2, resourcesPath lookups, MCP node-host paths, unguarded `app.asar` joins, Claude-in-Chrome bridge transport ×2). `enable-cowork.py` (run by `install.sh` and `PKGBUILD`): Cowork platform gate → supported, `getHostPlatform()` throw → `darwin-x64`, file:// exemption added at each IPC origin-validation guard (other origins still validated), return-style "Unsupported platform" gates → supported, the automount-root check forced to its non-darwin regex so `/home` is not treated as an automount root |
+| `stubs/cowork/*.js` (33 modules) and `cowork-plugin-shim.sh` | **Our code** | Session orchestration, IPC overrides, env filtering, credential classification, exec allowlisting |
+| `stubs/frame-fix/*.js` | **Our code** | Electron entry wrapper: platform spoofing, window fixes, spawn interception (also installed in the bundle's worker processes), `claude://` forwarding |
+| Main-process bundle (`linux-app-extracted/.vite/build/index.js` and its `index*.chunk-*.js` files) | **Anthropic's code, patched** | `patch-index.sh`: 12 sed passes (macOS titlebar options ×2, file:// preload origin check, `--effort xhigh`→`max`, Handoff API ×2, resourcesPath lookups, MCP node-host paths, unguarded `app.asar` joins, Claude-in-Chrome bridge transport ×2, and the `claude-ui://bundle` origin validators: the app's own internal pages are accepted as in a packaged app, `localhost` pages no longer are). `enable-cowork.py` (run by `install.sh` and `PKGBUILD`): Cowork platform gate → supported, `getHostPlatform()` throw → `darwin-x64`, file:// exemption added at each IPC origin-validation guard (other origins still validated), return-style "Unsupported platform" gates → supported, the automount-root check forced to its non-darwin regex so `/home` is not treated as an automount root, the no-follow open flag forced to its Linux value (`O_NOFOLLOW`) |
 | `linux-app-extracted/.vite/build/mainView.js` (preload) | **Anthropic's code, patched** | One pass in `patch-index.sh`: accept `file:` protocol in the preload's origin check |
 | Web app loaded in the window | **Not modified** | `frame-fix-wrapper.js` injects CSS (window drag regions), a script that relabels "Claude for Mac" text, and SPA navigation scripts for space links; none touch auth |
 | Claude Code binary | **Unmodified** | Handles its own authentication |

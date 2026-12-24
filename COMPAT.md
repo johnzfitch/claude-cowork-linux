@@ -5,8 +5,8 @@ to work with claude-cowork-linux. `install.sh` and the launcher grep the
 machine-readable lines below; the table further down is for humans.
 
 <!-- machine-readable; do not remove the next two lines -->
-<!-- LAST_TESTED_ASAR_VERSION=19.39161.7 -->
-<!-- LAST_TESTED_DATE=2026-12-22 -->
+<!-- LAST_TESTED_ASAR_VERSION=1.26832.0 -->
+<!-- LAST_TESTED_DATE=2026-08-07 -->
 
 ## Tested versions
 
@@ -27,7 +27,8 @@ machine-readable lines below; the table further down is for humans.
 | 1.46388.3 | [UNTESTED] | 2026-09-05 | Reported failing in #189 via the **AUR** package, and the failure was not this version's fault: `makepkg` aborted with `Platform-gate function not found in .../.vite/build/index.js`, which is what a recipe that patches `index.js` alone prints on any split-entry bundle. The AUR listing was pinned at `pkgrel` 10 (its last successful publish, 2026-03-26) while chunk sweeping landed in `pkgrel` 12 -- the publish workflow had been failing on a malformed `AUR_SSH_KEY` since 2026-04-23. Because `source=` clones this repo unpinned, the reporter ran a current `enable-cowork.py` from an old `build()`. A second reporter on the same issue puts the gate at `EIn()` in `index.chunk-CDE6UiKb.js` on the asar bundled with Claude Desktop 2.110.0, which `enable-cowork.py`'s regex fallback matches (covered by `tests/test-cowork-patch.sh` section 7). **Still `[UNTESTED]`:** nobody has reported a successful build on this version, and the fix for #189 makes the failure legible rather than proving the bundle works. Do not read this row as a green light. Separately, #190 reports bridge file write-back failing on this build with `ERR_INVALID_ARG_TYPE`: `openBeneath()` returned an `fs.promises` FileHandle where the bundle drives a raw numeric fd through the `node:fs` callback APIs. Fixed by returning a raw fd; the contributor exercised that end to end on a real install, against the version before this tree hardened the `*Beneath` ops (pinned-parent anchoring, fd-based mode copy). Status left as is: that report is of the write path, not a full Cowork session. No pinning row -- see below. |
 | 2.7032.0  | [UNTESTED] | 2026-09-24 | Contributor-reported in #195 (Arch + KDE Plasma/Wayland, AUR package, system Electron) with three packaging failures, each fixed here but not yet run against this bundle by a maintainer. (1) Launch died on `systemPreferences.registerDefaults is not a function` (also #191 on 2.110.0); the rest of the darwin-only `systemPreferences` surface is now stubbed in one pass with refusing answers to every capability question. (2) **Argv-shape change:** the bundle invokes the wrapper as `disclaimer --pgroup -- <cmd> [args...]`. `resolveDisclaimerCommand()` read `--pgroup` as the command (`[exec-capability] BLOCKED (unresolvable): --pgroup`), and the AUR `Helpers/disclaimer` then ran `exec --pgroup` (exit 2). Flags before the separator are now consumed when every one is flag-shaped; the AUR script was also made fail-closed, since it used to `exec` any command the registry refused. `--pgroup` is ignored, not emulated. (3) The AUR package installed no icon for `Icon=claude-cowork`. No pinning row -- see below. |
 | 18.35363.2 | [UNTESTED] | 2026-12-06 | Reported failing in #209 on 18.19841.1 via the **AUR** package (Arch + KDE Plasma, Electron 44): launch died on `systemPreferences.setUserDefault is not a function`. **Entry-point change:** `package.json` `main` is now `.vite/build/launcher.js`, not `.vite/build/index.pre.js`, so neither `PKGBUILD` nor `launch.sh` repointed it and `frame-fix-wrapper.js` never loaded. `launcher.js` only sets up a V8 compile cache for the shipped macOS/Windows bytecode and then `require()`s `./index.pre.js`, which `frame-fix-entry.js` loads itself; both scripts now rewrite either name, and the recipe fails the build on any other. The bundle also ships no top-level `Resources/*.json` (i18n lives inside the asar), which aborted `package()`. Checked statically against the real 18.35363.2 bundle, not launched: the entry rewrite applies, `patch-index.sh` passes its strict syntax check, and `enable-cowork.py --sweep` finds the platform gate. **Needs Node 24+ at build time:** under Node 22, 93 of the unpatched chunks already fail `node --check`. Three `patch-index.sh` passes find no target here (titlebar options, `--effort`, the bridge `net.WebSocket` fallback), and the automount check is the `(net|home|network)` form of #210. The reporter confirms the app starts with the entry-point workaround; nobody has run this tree against this build. |
-| 19.39161.7 | [PARTIAL]  | 2026-12-22 | First **19.x** build run against this tree, contributor-verified in the GUI (Ubuntu 24.04 + GNOME Wayland, npm Electron **45.7.0** -- the bundle's own Electron -- with `--no-sandbox`), installed from the first-party `.zip` pinned below. **Needs Electron >= 45:** the bridge (Claude-in-Chrome, remote control, voice) now uses `net.WebSocket` with no `ws` fallback (the `forceWs` passes in `patch-index.sh` find no target), and internal windows load `claude-ui://bundle/...` through `protocol.registerSource`, called outside its try. npm Electron 42.1.0 has neither, so internal windows load blank; 45.7.0 has both (probed headless). `install.sh` only installs Electron when none is present, so an existing 42.x install has to be upgraded by hand. Layout: `main` is `launcher.js` (as on 18.x); 1235 `index.chunk-*` files; platform gate `v6a()` in `index.chunk-gi3tjcrw.js`; IPC origin guards are 2 factory sites (helper `CMe`) plus 6 inline in `index.chunk-ikp0o06d.js`; the preloads carry 1 + 9 validators, none natively `file:`-exempt; the automount check is the `(net|home|network)` form; `--effort` is a single `--effort=` argv element, so that pass finds no target (harmless). Three fixes are needed on top of this tree, in three PRs: #223 (`patch-index.sh`: the disclaimer accessor is no longer adjacent to its builder; a new `ChildProcess.prototype.spawn` hook would reroute every main-process script spawn into the exit-127 disclaimer stub; two main-process validators accept `claude-ui://bundle` only when packaged), #222 (`@ant/claude-native`: new `verifyLeafBeneath` -- without it every open of an existing file threw "older than safe-fs expects" -- plus `symlinkBeneath`, `mountsInMacFolder`, `anyProcessRunsFrom`, and the 47 optional add-on calls the bundle makes as `loader()?.X()`, e.g. `getFrontmostAppInfo`, which broke sending in the Code tab), and #224 (`frame-fix-wrapper.js`: `app.isActive`, read on the first window focus at launch -- `TypeError: u.app.isActive is not a function` -- and `app.setActivationPolicy`). With all three: Cowork session start with Opus 5.6, MCP servers connected, and the Code tab work; the contributor also reports the tool consent prompt, About, find-in-page and Chrome pairing working. **Why `[PARTIAL]`:** `launch.sh --perf` cannot work on this build -- the app exits when given `--remote-debugging-port` -- and the report does not cover the whole checklist: it was an `install.sh --update` over an existing install (not a first run), with an existing login (the `claude://` OAuth callback was not exercised), and neither the in-app shell / PTY panel nor an explicit MCP tool call was checked. Not exercised by a maintainer. |
+| 19.28495.1 | [PARTIAL]  | 2026-12-16 | Contributor-tested in #215 on openSUSE Tumbleweed + KDE Plasma 6 Wayland, Electron 44 (npm), Node 26, with that PR's own safe-fs and add-on stubs: the app starts without `is not a function` errors and the startup log no longer shows `[download] not placed` or `[rc-serve] owed deletes`. The bundle treats safe-fs roots as directory fds and calls more `*Beneath` ops than 18.x. This tree covers the same calls with the implementations from #222, not run on this build. Not verified: sign-in flow, Cowork sessions, downloads and attachments in use, printing. No pinning row. |
+| 19.39161.7 | [PARTIAL]  | 2026-12-22 | First **19.x** build run against this tree, contributor-verified in the GUI (Ubuntu 24.04 + GNOME Wayland, npm Electron **45.7.0** -- the bundle's own Electron -- with `--no-sandbox`), installed from the first-party `.zip` pinned below. **Needs Electron >= 45:** the bridge (Claude-in-Chrome, remote control, voice) now uses `net.WebSocket` with no `ws` fallback (the `forceWs` passes in `patch-index.sh` find no target), and internal windows load `claude-ui://bundle/...` through `protocol.registerSource`, called outside its try. npm Electron 42.1.0 has neither, so internal windows load blank; 45.7.0 has both (probed headless). `install.sh` only installs Electron when none is present, so an existing 42.x install has to be upgraded by hand. Layout: `main` is `launcher.js` (as on 18.x); 1235 `index.chunk-*` files; platform gate `v6a()` in `index.chunk-gi3tjcrw.js`; IPC origin guards are 2 factory sites (helper `CMe`) plus 6 inline in `index.chunk-ikp0o06d.js`; the preloads carry 1 + 9 validators, none natively `file:`-exempt; the automount check is the `(net|home|network)` form; `--effort` is a single `--effort=` argv element, so that pass finds no target (harmless). The report ran this tree plus #222, #223 and #224. Their fixes are now in the tree: two main-process validators accept `claude-ui://bundle` only when packaged (`patch-index.sh`); `@ant/claude-native` gained `verifyLeafBeneath` -- without it every open of an existing file threw "older than safe-fs expects" -- plus `symlinkBeneath`, `mountsInMacFolder`, `anyProcessRunsFrom` and the 47 optional add-on calls the bundle makes as `loader()?.X()`, e.g. `getFrontmostAppInfo`, which broke sending in the Code tab; and `frame-fix-wrapper.js` stubs `app.isActive`, read on the first window focus at launch, and `app.setActivationPolicy`. One differs from what the contributor ran: #223 patched the disclaimer wrap out of the worker bundles and disabled the new `ChildProcess.prototype.spawn` hook that reroutes script spawns into the exit-127 stub; here the wrap stays and `stubs/cowork/spawn_gate.js` answers it through the exec registry in every process. In the contributor's run, Cowork session start with Opus 5.6, MCP servers connected, and the Code tab work; the contributor also reports the tool consent prompt, About, find-in-page and Chrome pairing working. **Why `[PARTIAL]`:** `launch.sh --perf` cannot work on this build -- the app exits when given `--remote-debugging-port` -- and the report does not cover the whole checklist: it was an `install.sh --update` over an existing install (not a first run), with an existing login (the `claude://` OAuth callback was not exercised), and neither the in-app shell / PTY panel nor an explicit MCP tool call was checked. Not exercised by a maintainer. |
 
 Status legend:
 
@@ -73,18 +74,16 @@ that build was actually verified against.
 
 The 1.28929.0 row was contributed in #171. Neither its URL nor its
 checksum has been re-fetched here, so treat it as a contributor pointer
-until someone verifies the bytes. `LAST_TESTED_ASAR_VERSION` was
-deliberately not moved to it: the machine-readable line drives the
-installer's "newer than tested" warning, so moving it to a version nobody
-has run against *this* tree would suppress a warning that is still earned.
+until someone verifies the bytes. `LAST_TESTED_ASAR_VERSION` deliberately
+stays at 1.26832.0: that is the newest build exercised end-to-end against
+*this* tree, and the machine-readable line drives the installer's
+"newer than tested" warning, so moving it to a version nobody has run
+here would suppress a warning that is still earned.
 
-The 19.39161.7 row was contributed in #224. The archive was downloaded
-from that URL on 2026-12-22; the SHA-256 is `sha256sum` of that exact file,
-the one the build was installed and GUI-verified from. It is the newest
-build exercised end to end against this tree with #223, #222 and #224
-applied, on Electron 45.7.0, so `LAST_TESTED_ASAR_VERSION` points at it --
-but note its row: it needs Electron >= 45, which the installer does not
-enforce.
+The 19.39161.7 row was contributed in #224: the SHA-256 is that of the
+file the contributor downloaded on 2026-12-22 and installed from. It does
+not move `LAST_TESTED_ASAR_VERSION` either, for the same reason, and that
+build needs Electron >= 45, which the installer does not enforce.
 
 Neither 1.30096.5 (#187) nor 1.40609.0 (#185) has a pinning row: those
 reports recorded the version but not the CDN URL they downloaded from,
@@ -97,14 +96,14 @@ To pin and verify a tested version:
 ```sh
 # 1. Download the tested build directly from Anthropic's CDN. Use -o to name
 #    the file predictably; curl -fLO would keep the long hash-based filename.
-#    The last tested build, 19.39161.7, is a .zip:
-curl -fL -o Claude-19.39161.7.zip "<CDN URL from the table above>"
+#    The last tested build, 1.26832.0, is a .zip:
+curl -fL -o Claude-1.26832.0.zip "<CDN URL from the table above>"
 
 # 2. Verify the checksum matches the SHA-256 recorded above.
-sha256sum Claude-19.39161.7.zip
+sha256sum Claude-1.26832.0.zip
 
 # 3. Install from the verified archive (the installer does not re-download).
-CLAUDE_ARCHIVE="$PWD/Claude-19.39161.7.zip" bash install.sh
+CLAUDE_ARCHIVE="$PWD/Claude-1.26832.0.zip" bash install.sh
 ```
 
 These URLs and checksums are best-effort pointers contributed by users,
