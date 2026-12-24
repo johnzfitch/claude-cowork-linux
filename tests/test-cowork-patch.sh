@@ -699,11 +699,13 @@ fi
 # The corruption guard must actually fire, on stderr, without changing the
 # exit code — both callers read non-zero as "no platform gate here", so failing
 # that way would hide the corruption instead of surfacing it.
+# The fixture parses until a pass breaks it: `return` is not allowed in a static
+# block, and that is what the throw becomes.
 BADJS="$TMP/unparseable.js"
 cat > "$BADJS" <<'EOF'
 "use strict";
 function ke(){let t=process.platform;if(t!==`darwin`&&t!==`win32`)return{status:`unsupported`,reason:`nope`};return{status:`supported`}}
-function oops(){ return 1)  }
+class Oops{static{throw Error(`Unsupported platform: x`)}}
 EOF
 BADERR="$(python3 "$REPO_ROOT/enable-cowork.py" "$BADJS" 2>&1 >/dev/null)"
 BADRC=$?
@@ -718,6 +720,49 @@ if [[ "$BADRC" -eq 0 ]]; then
   pass "corruption guard leaves the exit-code contract alone"
 else
   fail "corruption guard changed the exit code (callers read non-zero as 'no gate here')"
+fi
+
+# 19.x chunks use `using`, which Node 22 rejects unpatched too. That is not
+# corruption, and saying "do not ship it" for it sent people looking for one.
+FUTUREJS="$TMP/future-syntax.js"
+cat > "$FUTUREJS" <<'EOF'
+function ke(){let t=process.platform;if(t!==`darwin`&&t!==`win32`)return{status:`unsupported`,reason:`nope`};return{status:`supported`}}
+function n(){syntax from the future;}
+EOF
+FUTUREOUT="$(python3 "$REPO_ROOT/enable-cowork.py" "$FUTUREJS" 2>&1)"
+if [[ "$HAVE_NODE" -eq 0 ]]; then
+  skip "a file node cannot read unpatched is not called corrupt (node not installed)"
+elif [[ "$FUTUREOUT" == *"Syntax check skipped"* && "$FUTUREOUT" != *"not valid JavaScript"* ]]; then
+  pass "a file node cannot read unpatched is not called corrupt"
+else
+  fail "a file node cannot read unpatched is not called corrupt"
+fi
+
+# --batch: same files, same bytes, same exit code as one run per file.
+BATCH="$TMP/batch"; mkdir -p "$BATCH/one" "$BATCH/all"
+cat > "$BATCH/one/index.chunk-GATE0000.js" <<'EOF'
+function ke(){let t=process.platform;if(t!==`darwin`&&t!==`win32`)return{status:`unsupported`,reason:`nope`};return{status:`supported`}}
+EOF
+echo 'let a=process.platform==="darwin"?536870912:n;' > "$BATCH/one/index.chunk-FLAG0000.js"
+echo '"use strict";' > "$BATCH/one/index.js"
+cp "$BATCH/one/"* "$BATCH/all/"
+for f in "$BATCH/one/"*; do python3 "$REPO_ROOT/enable-cowork.py" "$f" --sweep >/dev/null 2>&1; done
+BATCHOUT="$(python3 "$REPO_ROOT/enable-cowork.py" --batch "$BATCH/all/"* 2>&1)"; BATCHRC=$?
+if [[ "$BATCHRC" -eq 0 ]] && diff -r "$BATCH/one" "$BATCH/all" >/dev/null; then
+  pass "--batch patches what one run per file patches"
+else
+  fail "--batch patches what one run per file patches (rc=$BATCHRC)"
+fi
+if [[ "$BATCHOUT" == *"SUCCESS"* && "$BATCHOUT" != *"ERROR"* ]]; then
+  pass "--batch does not report the expected misses"
+else
+  fail "--batch does not report the expected misses"
+fi
+if BATCHOUT="$(python3 "$REPO_ROOT/enable-cowork.py" --batch "$BATCH/all/index.js" 2>&1)" ||
+   [[ "$BATCHOUT" != *"Platform-gate function not found in any"* ]]; then
+  fail "--batch says so and exits non-zero when no file holds the gate"
+else
+  pass "--batch says so and exits non-zero when no file holds the gate"
 fi
 
 # The shared patch passes against the same shapes.
@@ -1187,6 +1232,68 @@ if find "$CSTR" -name '*cowork-cu-bak*' | grep -q .; then
   fail "no claude-ui backup file left in the build tree"
 else
   pass "no claude-ui backup file left in the build tree"
+fi
+
+# A localhost bypass the pass did not recognise must be reported, whether it
+# has its operands the other way round or sits in another chunk.
+CLEFT="$TMP/claudeui-leftover"; mkdir -p "$CLEFT"
+echo '"use strict";' > "$CLEFT/index.js"
+echo 'function h(t){return t==="claude-ui://bundle"&&u.app.isPackaged===!0}' > "$CLEFT/index.chunk-Ui000000.js"
+echo 'function l(t){return u.app.isPackaged===!1&&t.hostname==="localhost"}' > "$CLEFT/index.chunk-L0ca1000.js"
+CLEFTOUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; patch_index_apply_all "$CLEFT" ) 2>&1 )"
+if grep -q 'index.chunk-L0ca1000.js still accepts any localhost page' <<<"$CLEFTOUT"; then
+  pass "a localhost bypass left behind is reported"
+else
+  fail "a localhost bypass left behind is reported"
+fi
+if grep -q 'still accepts any localhost page' <<<"$COUT$COUT2$CDOTOUT"; then
+  fail "no such report when the pass removed it"
+else
+  pass "no such report when the pass removed it"
+fi
+
+section "10. The launcher's syntax check"
+# launch.sh names its Electron, whose Node can be newer than the installed one,
+# and a stamp that says what has been checked. The fake Electron accepts
+# everything; a syntax no Node knows stands in for `using`.
+if [[ "$HAVE_NODE" -eq 0 ]]; then
+  skip "launcher syntax check (node not installed)"
+else
+  VDIR="$TMP/verify"; mkdir -p "$VDIR/build"
+  VSTAMP="$VDIR/stamp"
+  VNEW="$VDIR/build/index.chunk-FUTURE00.js"
+  echo '"use strict";' > "$VDIR/build/index.js"
+  echo 'function n(){syntax from the future;}' > "$VNEW"
+  printf '#!/bin/sh\necho run >> "%s"\ncat\n' "$VDIR/electron.log" > "$VDIR/electron"
+  chmod +x "$VDIR/electron"
+  verify() {
+    ( source "$SHARED"; patch_index_collect_targets "$VDIR/build"
+      PATCH_INDEX_ELECTRON="$1" PATCH_INDEX_SYNTAX_STAMP="$VSTAMP" PATCH_INDEX_STRICT_SYNTAX=1 \
+        patch_index_verify_syntax ) 2>&1
+  }
+  if ! verify "" >/dev/null && [[ ! -e "$VSTAMP" ]] && ! verify "" >/dev/null; then
+    pass "a file nothing can parse is reported on every launch"
+  else
+    fail "a file nothing can parse is reported on every launch"
+  fi
+  if VOUT="$(verify "$VDIR/electron")" && [[ -z "$VOUT" && -e "$VSTAMP" ]]; then
+    pass "a file Electron can parse is accepted"
+  else
+    fail "a file Electron can parse is accepted ($VOUT)"
+  fi
+  touch -d '1 minute ago' "$VDIR/build/"*
+  verify "$VDIR/electron" >/dev/null
+  if [[ "$(wc -l < "$VDIR/electron.log")" -eq 1 ]]; then
+    pass "an unchanged tree is not checked again"
+  else
+    fail "an unchanged tree is not checked again"
+  fi
+  touch -d '1 minute' "$VNEW"
+  if verify "" >/dev/null; then
+    fail "a file changed since is checked again"
+  else
+    pass "a file changed since is checked again"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

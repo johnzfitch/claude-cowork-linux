@@ -1016,7 +1016,14 @@ apply_patches() {
     # than print a misleading "Patches applied".
     log_info "Applying cowork patch to ${#targets[@]} file(s)..."
     local t any_patched=""
-    for t in "${targets[@]}"; do
+    if grep -q -- "'--batch'" "$patch_script"; then
+        if python3 "$patch_script" --batch "${targets[@]}"; then
+            any_patched=1
+        fi
+        targets=()
+    fi
+    # An enable-cowork.py from an older $INSTALL_DIR takes one file at a time.
+    for t in "${targets[@]+"${targets[@]}"}"; do
         # --sweep: this loop is the sweep, so a file without the platform gate is
         # an expected miss. Unflagged, enable-cowork.py reads such a miss as the
         # stale-recipe error of #189, which would fire on index.js on every
@@ -1386,6 +1393,21 @@ automount_patch_state() {
     fi
 }
 
+# Same for the O_NOFOLLOW patch: does the bundle still ask for macOS's
+# O_NOFOLLOW_ANY, a flag Linux ignores, when it means "do not follow links"?
+nofollow_patch_state() {
+    local build_dir="$1"
+    if grep -rqs --include='index.js' --include='index*.chunk-*.js' \
+        'cowork-nofollow-patched' "$build_dir" 2>/dev/null; then
+        echo patched
+    elif grep -rqsE --include='index.js' --include='index*.chunk-*.js' \
+        '=process\.platform===["`]darwin["`]\?536870912:' "$build_dir" 2>/dev/null; then
+        echo unpatched
+    else
+        echo absent
+    fi
+}
+
 # Runs bubblewrap with the options a device_bash call uses
 # (stubs/cowork/bridge_sandbox.js): a user namespace with nested ones
 # disabled, size-capped tmpfs mounts (/dev/shm, /tmp), a folder bound by fd
@@ -1711,6 +1733,18 @@ doctor() {
                 ;;
             unpatched)
                 log_warn "Automount patch: not applied -- folders under /home are refused, so a linked claude.ai chat sees no home folders (re-run install.sh; if this warning stays, this checkout's enable-cowork.py does not recognise this build's rule: update the checkout)"
+                warn=$((warn + 1))
+                ;;
+        esac
+        # launch.sh does not apply this one, so an updated checkout alone
+        # leaves an existing install without it.
+        case "$(nofollow_patch_state "$app_dir/.vite/build")" in
+            patched)
+                log_success "O_NOFOLLOW patch: applied"
+                ok=$((ok + 1))
+                ;;
+            unpatched)
+                log_warn "O_NOFOLLOW patch: not applied -- the app follows symbolic links where it means to refuse them (re-run install.sh)"
                 warn=$((warn + 1))
                 ;;
         esac

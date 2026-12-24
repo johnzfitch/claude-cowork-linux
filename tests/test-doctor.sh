@@ -99,6 +99,16 @@ assert_eq "$(automount_patch_state "$TMP/bg")" absent "the Glob/Grep /home guard
 make_build "$TMP/bn" 'let t=/^\/(net|network)(\/|$)/;'
 assert_eq "$(automount_patch_state "$TMP/bn")" absent "an alternation without home is not flagged"
 
+# O_NOFOLLOW_ANY, which Linux ignores: same three answers.
+SITE_NOFOLLOW='let a=process.platform===`darwin`?536870912:n;'
+make_build "$TMP/nf" "$SITE_NOFOLLOW"
+assert_eq "$(nofollow_patch_state "$TMP/nf")" unpatched "macOS O_NOFOLLOW_ANY still selected: unpatched"
+assert_eq "$(nofollow_patch_state "$TMP/b5")" absent "a build without the flag: absent"
+if command -v python3 >/dev/null 2>&1; then
+    python3 "$REPO_ROOT/enable-cowork.py" "$TMP/nf/index.chunk-TEST.js" --sweep >/dev/null 2>&1
+    assert_eq "$(nofollow_patch_state "$TMP/nf")" patched "after enable-cowork.py: O_NOFOLLOW patched"
+fi
+
 # The real patcher flips it to patched (the 1.x shape: every patcher
 # version matches it; the 5.x shape is covered in test-cowork-patch.sh).
 if command -v python3 >/dev/null 2>&1; then
@@ -176,6 +186,9 @@ if grep -qE '\[ERROR\].*(Automount|device_bash)' <<< "$report"; then
 else
     pass "neither bridge check is reported as a failure"
 fi
+printf '%s\n' "$SITE_NOFOLLOW" > "$INSTALL_DIR/linux-app-extracted/.vite/build/index.chunk-TEST.js"
+report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
+assert_has "$report" "[WARN] O_NOFOLLOW patch: not applied" "O_NOFOLLOW_ANY still in the bundle: a warning"
 printf '%s\n' "$SITE_5X" '/*cowork-automount-patched*/' > "$INSTALL_DIR/linux-app-extracted/.vite/build/index.chunk-TEST.js"
 report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
 assert_has "$report" "[OK] Automount patch: applied" "marker present: reported applied"

@@ -57,6 +57,9 @@
 #   patch_index_verify_syntax
 #       node --check every file in INDEX_TARGETS. Warns and returns 0 by
 #       default; returns 1 on a parse error when PATCH_INDEX_STRICT_SYNTAX=1.
+#       PATCH_INDEX_ELECTRON=<electron> also accepts what that Electron parses.
+#       PATCH_INDEX_SYNTAX_STAMP=<file> skips files older than the last clean
+#       check, which that file records.
 #
 #   patch_index_apply_all <build_dir>
 #       collect targets -> every pass, in order -> mainView.js -> verify syntax.
@@ -152,15 +155,21 @@ patch_index() {
 # should not refuse to start an app that would otherwise work.
 patch_index_verify_syntax() {
   command -v node >/dev/null 2>&1 || return 0
-  local f bad=0
+  local f bad=0 stamp="${PATCH_INDEX_SYNTAX_STAMP:-}"
+  local -a todo=() rest
+  for f in "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}"; do
+    # -nt is also true when there is no stamp yet.
+    [ -f "$f" ] && { [ -z "$stamp" ] || [ "$f" -nt "$stamp" ]; } && todo+=("$f")
+  done
   # A node process per file took 23 s for the ~1000 chunks of 19.x, on every
   # launch. So parse them all in one process first, the way node --check parses
   # CommonJS, and run node --check only on what that did not accept. If the one
   # process fails, nothing is accepted and every file gets the full check.
-  local -A parsed=()
-  while IFS= read -r -d '' f; do
-    parsed["$f"]=1
-  done < <(printf '%s\0' "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}" | node -e '
+  #
+  # Then the same with Electron's own Node, when the caller names it: that is
+  # what runs these files, and it can be newer than the installed Node. 19.x
+  # uses `using`, which Node 22 rejects -- 116 false alarms and 4 s per launch.
+  local parser='
     const fs = require("fs"), vm = require("vm");
     const params = ["exports", "require", "module", "__filename", "__dirname"];
     for (const file of fs.readFileSync(0, "utf8").split("\0").filter(Boolean)) {
@@ -168,15 +177,31 @@ patch_index_verify_syntax() {
         vm.compileFunction(fs.readFileSync(file, "utf8"), params, { filename: file });
       } catch { continue; }
       fs.writeSync(1, file + "\0");
-    }' 2>/dev/null)
-  for f in "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}"; do
-    [ -f "$f" ] || continue
-    [ -z "${parsed["$f"]:-}" ] || continue
+    }'
+  local engine
+  for engine in node "${PATCH_INDEX_ELECTRON:-}"; do
+    [ -n "$engine" ] && [ "${#todo[@]}" -gt 0 ] || continue
+    local -A parsed=()
+    while IFS= read -r -d '' f; do
+      parsed["$f"]=1
+    done < <(printf '%s\0' "${todo[@]}" |
+             ELECTRON_RUN_AS_NODE=1 timeout 60 "$engine" -e "$parser" 2>/dev/null)
+    rest=()
+    for f in "${todo[@]}"; do
+      [ -n "${parsed["$f"]:-}" ] || rest+=("$f")
+    done
+    todo=("${rest[@]+"${rest[@]}"}")
+  done
+  for f in "${todo[@]+"${todo[@]}"}"; do
     if ! node --check "$f" 2>/dev/null; then
       echo "WARNING: $f fails node --check after patching" >&2
       bad=$((bad + 1))
     fi
   done
+  # Only a clean check moves the stamp, so a broken file is named every time.
+  if [ "$bad" -eq 0 ] && [ -n "$stamp" ]; then
+    touch "$stamp" 2>/dev/null || true
+  fi
   if [ "$bad" -gt 0 ]; then
     echo "WARNING: $bad patched chunk(s) failed syntax check" >&2
     [ "${PATCH_INDEX_STRICT_SYNTAX:-0}" = "1" ] && return 1
@@ -285,6 +310,18 @@ patch_index_apply_all() {
      find "$build_dir" -maxdepth 1 -type f -name 'index*.js' -exec grep -lF 'claude-ui://bundle' {} + 2>/dev/null | grep -q . &&
      ! find "$build_dir" -maxdepth 1 -type f -name 'index*.js' -exec grep -lF 'cowork-claude-ui-origin-patched' {} + 2>/dev/null | grep -q .; then
     echo "WARNING: claude-ui:// isPackaged validator not found in any $build_dir/index*.js -- internal windows may be refused by DesktopIntl/LocalExecConsent" >&2
+  fi
+
+  # The accepting half above and the localhost half need not sit in one file or
+  # keep one operand order. If a localhost bypass is left anywhere in a tree that
+  # uses the scheme, say so, or the marker would claim more than was done.
+  local _cu_gate='[A-Za-z0-9_$]+\.app\.isPackaged===!1'
+  local _cu_host='[A-Za-z0-9_$.]+\.hostname===["`]localhost["`]'
+  if find "$build_dir" -maxdepth 1 -type f -name 'index*.js' -exec grep -lF 'claude-ui://bundle' {} + 2>/dev/null | grep -q .; then
+    while IFS= read -r _cu_file; do
+      echo "WARNING: $_cu_file still accepts any localhost page as an internal window (unpackaged-mode check not recognised)" >&2
+    done < <(find "$build_dir" -maxdepth 1 -type f -name 'index*.js' \
+               -exec grep -lE "$_cu_host&&$_cu_gate|$_cu_gate&&$_cu_host" {} + 2>/dev/null | sort)
   fi
 
   # Fix macOS Handoff API: invalidateCurrentActivity() and setUserActivity() are

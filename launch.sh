@@ -208,6 +208,10 @@ source "$SCRIPT_DIR/patch-index.sh"
 # the warning because build() always starts from a fresh `asar extract`, where a
 # miss really does mean a pattern stopped matching.
 PATCH_INDEX_WARN_ON_MISS=0
+# Check the syntax with the Electron that will run the files, and only of what
+# changed since the last clean check.
+PATCH_INDEX_ELECTRON="$ELECTRON_BIN"
+PATCH_INDEX_SYNTAX_STAMP="$(dirname "$ASAR_FILE")/.syntax-checked"
 
 patch_index_apply_all "linux-app-extracted/.vite/build"
 
@@ -216,13 +220,8 @@ patch_index_apply_all "linux-app-extracted/.vite/build"
 _needs_repack=false
 if [ ! -f "$ASAR_FILE" ]; then
   _needs_repack=true
-else
-  while IFS= read -r -d '' _f; do
-    if [ "$_f" -nt "$ASAR_FILE" ]; then
-      _needs_repack=true
-      break
-    fi
-  done < <(find linux-app-extracted -type f -print0)
+elif [ -n "$(find linux-app-extracted -type f -newer "$ASAR_FILE" -print -quit)" ]; then
+  _needs_repack=true
 fi
 if [ "$_needs_repack" = true ]; then
   echo "Repacking app.asar..."
