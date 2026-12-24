@@ -388,6 +388,8 @@ const OPTIONAL_ADDON_CALLS = [
   'restoreWindowToFullScreen', 'restoreWindowToSpace',
   'sendMacPagePrintEvent', 'setMacCoveredCheck', 'setMacFilePanelGuard', 'setMacLowMemoryPause',
   'setMacPanelFolderLook', 'setMacTextLookupMode', 'takeMacTextLookupTimes', 'windowUncoveredShare',
+  'allowMacPagePicker', 'sendMacPagePickerEvents',
+  'getDisplayUuid', 'isSpeakerMuted', 'keepWindowInCycle', 'lockScreen', 'watchPlayingSound', // 19.56994.1
   // process / file / diagnostics
   'contentVersionAt', 'contentVersionOf', 'cpuLacksSse42', 'endChildIfSuspended', 'exitWithin',
   'lockFile', 'parsePlistValue', 'processImagePagesInUse', 'readProcessImageAhead',
@@ -427,6 +429,25 @@ for (const name of OPTIONAL_ADDON_ARRAY_CALLS) {
 //   - telemetry reads `LOADER()?.readMacSessionState()?.onConsole`, which
 //     needs the member to exist and gives undefined for null.
 macOnlyAddonCalls.readMacSessionState = function () { return null; };
+
+// Work the add-on would carry out, whose callers take any answer as "done":
+// the device registry reads `await LOADER()?.hardwareKeyGetOrCreate(...)` as a
+// key that now exists. These reject, so nothing is ever reported as created,
+// signed, attested, shared or removed. The key calls need their own message:
+// the registry maps the "hardwareKeyUnavailable:" prefix to "no_tpm" (a device
+// without a hardware key) and fails the device lookup on any other. The others
+// lead with the errno, which their callers parse out of the message.
+function rejectOnLinux(message) {
+  return () => Promise.reject(Object.assign(new Error(message), { code: 'ENOSYS' }));
+}
+for (const name of ['hardwareKeyGetOrCreate', 'hardwareKeySign']) {
+  macOnlyAddonCalls[name] = rejectOnLinux('hardwareKeyUnavailable: no hardware-backed key store on Linux');
+}
+for (const name of [
+  'attestedMachRequest', 'heldBlocksAt', 'materializeDatalessFile', 'removeTreeAt', 'shareBlocksAt',
+]) {
+  macOnlyAddonCalls[name] = rejectOnLinux('ENOSYS: not available on Linux');
+}
 
 // ============================================================
 // Module initialization

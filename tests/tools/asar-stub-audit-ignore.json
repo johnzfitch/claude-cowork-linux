@@ -38,5 +38,16 @@
   "swift.screenshots": "Field of the app's own Quick Entry sharing settings (`oDa().screenshots`), not an add-on member.",
   "swift.getPersonsPointerComesFirstEnabled": "Option callback the app passes to its darwin computer-use executor, not an add-on member.",
   "swift.keepsWholeClipboard": "Option callback of the app's computer-use executor (`e.keepsWholeClipboard?.()`), not an add-on member.",
-  "swift.userIsTypingToClaude": "Option callback of the app's computer-use executor (`e.userIsTypingToClaude?.()`), not an add-on member."
+  "swift.userIsTypingToClaude": "Option callback of the app's computer-use executor (`e.userIsTypingToClaude?.()`), not an add-on member.",
+  "native.a": "Minified method of an app object that reuses the variable name, not an add-on member.",
+  "native.o": "Minified method of an app object that reuses the variable name, not an add-on member.",
+  "native.add": "Set method, not an add-on member.",
+  "native.at": "Array method, not an add-on member.",
+  "native.delete": "Map/Set method, not an add-on member.",
+  "native.locked": "Field of the app's own lock state, not an add-on member.",
+  "native.replaceAll": "String method, not an add-on member.",
+  "native.set": "Map method, not an add-on member.",
+  "native.slice": "Array/Buffer method, not an add-on member.",
+  "native.awakeMilliseconds": "Method of claude-swift's networkPath object, called only after its subscribe() succeeds.",
+  "swift.bundleId": "Field of a running-app record, not an add-on member."
 }
