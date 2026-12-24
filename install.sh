@@ -316,6 +316,7 @@ install_dependencies() {
             die "Missing: $cmd"
         fi
     done
+    ensure_npm_tools_run
 
     local node_version
     node_version=$(node --version | sed 's/v//' | cut -d. -f1)
@@ -323,6 +324,44 @@ install_dependencies() {
         die "Node.js 18+ required, found v$node_version"
     fi
     log_success "Node.js version OK (v$node_version)"
+}
+
+# The npm package the `electron` command runs from. Empty for a system,
+# AppImage or Nix electron, and when the user points Electron elsewhere.
+npm_electron_dir() {
+    [[ -z "${ELECTRON_OVERRIDE_DIST_PATH:-}" ]] || return 0
+    local cli
+    cli="$(command -v electron 2>/dev/null)" || return 0
+    cli="$(readlink -f "$cli" 2>/dev/null)" || return 0
+    [[ "$cli" != */electron/cli.js ]] || dirname "$cli"
+}
+
+# npm installs both of these without complaint on a Node.js they do not support:
+#  - asar 4 needs Node 22.12 and crashes on start under Node 18, which is what
+#    Ubuntu 24.04 and Debian 12 package;
+#  - electron 42+ has no postinstall hook, so npm leaves the package without its
+#    binary. Electron would fetch it on first launch, from a desktop icon, where
+#    nobody sees a 100 MB download or its failure (also Node 22.12+).
+# So check that they work, not just that the commands exist.
+ensure_npm_tools_run() {
+    local node_version hint=""
+    node_version="$(node --version)"
+    if ! printf '22.12.0\n%s\n' "${node_version#v}" | sort -V -C; then
+        hint=" Current asar and Electron releases need Node.js 22.12 or newer, found $node_version. Upgrade Node.js, then re-run this installer."
+    fi
+
+    asar --version >/dev/null 2>&1 \
+        || die "asar is installed but does not run.${hint:- Run 'asar --version' to see why.}"
+
+    local electron_dir
+    electron_dir="$(npm_electron_dir)"
+    if [[ -n "$electron_dir" && ! -x "$electron_dir/dist/electron" ]]; then
+        log_info "Downloading the Electron binary..."
+        node "$electron_dir/install.js" || true
+        [[ -x "$electron_dir/dist/electron" ]] \
+            || die "Could not download the Electron binary.${hint:- See the error above, then retry with: node $electron_dir/install.js}"
+        log_success "Electron binary downloaded"
+    fi
 }
 
 install_electron_runtime_libs() {
@@ -1470,6 +1509,20 @@ doctor() {
             log_error "Node.js version: v$node_ver (need >= 18)"
             fail=$((fail + 1))
         fi
+    fi
+
+    # --- npm tools that are installed but cannot run ---
+    # See ensure_npm_tools_run.
+    if command_exists asar && ! asar --version >/dev/null 2>&1; then
+        log_error "asar: installed but does not run (current releases need Node.js 22.12+)"
+        fail=$((fail + 1))
+    fi
+    local electron_pkg
+    electron_pkg="$(npm_electron_dir)"
+    if [[ -n "$electron_pkg" && ! -x "$electron_pkg/dist/electron" ]]; then
+        log_error "Electron: the npm package is installed but its binary was never downloaded"
+        log_error "  Fix (needs Node.js 22.12+): node $electron_pkg/install.js"
+        fail=$((fail + 1))
     fi
 
     # --- Electron shared libraries ---

@@ -117,12 +117,15 @@ patch_index_collect_targets() {
 # patches keep working when a new build reshuffles variable names.
 patch_index() {
   local msg="$1" pat="$2" script="$3" f matched=""
-  for f in "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}"; do
-    if grep -qE "$pat" "$f" 2>/dev/null; then
-      sed -i -E "$script" "$f"
-      matched=1
-    fi
-  done
+  # One grep over all files, not one per file: 19.x has ~1000 chunks, and a
+  # process per chunk per pass cost 18 s on every launch. xargs keeps the list
+  # under the argument limit. Without targets grep gets one empty name and
+  # finds nothing.
+  while IFS= read -r -d '' f; do
+    sed -i -E "$script" "$f"
+    matched=1
+  done < <(printf '%s\0' "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}" |
+           xargs -0 grep -lZE -e "$pat" -- 2>/dev/null)
   if [ -n "$matched" ]; then
     echo "$msg"
   elif [ "$PATCH_INDEX_WARN_ON_MISS" != "0" ]; then
@@ -135,7 +138,7 @@ patch_index() {
 # instead of 2, and the last pass in particular is markerless and substitutes
 # globally on a bare `process.resourcesPath,"app.asar"` token, so a malformed
 # rewrite would otherwise surface as a blank window at launch with no clue which
-# pass produced it. node --check is cheap next to the repack and names the
+# pass produced it. The check is cheap next to the repack and names the
 # offending file. Warn rather than abort: a syntax error in a chunk we never
 # patched shouldn't block a launch that would otherwise work.
 #
@@ -149,8 +152,25 @@ patch_index() {
 patch_index_verify_syntax() {
   command -v node >/dev/null 2>&1 || return 0
   local f bad=0
+  # A node process per file took 23 s for the ~1000 chunks of 19.x, on every
+  # launch. So parse them all in one process first, the way node --check parses
+  # CommonJS, and run node --check only on what that did not accept. If the one
+  # process fails, nothing is accepted and every file gets the full check.
+  local -A parsed=()
+  while IFS= read -r -d '' f; do
+    parsed["$f"]=1
+  done < <(printf '%s\0' "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}" | node -e '
+    const fs = require("fs"), vm = require("vm");
+    const params = ["exports", "require", "module", "__filename", "__dirname"];
+    for (const file of fs.readFileSync(0, "utf8").split("\0").filter(Boolean)) {
+      try {
+        vm.compileFunction(fs.readFileSync(file, "utf8"), params, { filename: file });
+      } catch { continue; }
+      fs.writeSync(1, file + "\0");
+    }' 2>/dev/null)
   for f in "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}"; do
     [ -f "$f" ] || continue
+    [ -z "${parsed["$f"]:-}" ] || continue
     if ! node --check "$f" 2>/dev/null; then
       echo "WARNING: $f fails node --check after patching" >&2
       bad=$((bad + 1))
