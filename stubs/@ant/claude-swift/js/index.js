@@ -991,8 +991,10 @@ class SwiftAddonStub extends EventEmitter {
               '--type=method_call', '/org/freedesktop/FileManager1',
               'org.freedesktop.FileManager1.ShowItems',
               'array:string:' + itemUri, 'string:',
-            ], (err) => {
-              if (err) {
+            ], (err, _stdout, stderr) => {
+              // No reply in time means the file manager is still starting and
+              // will show the item; opening the folder too gives two windows.
+              if (err && !/\.NoReply\b/.test(stderr)) {
                 execFile('xdg-open', [revealDir], () => {});
               }
             });

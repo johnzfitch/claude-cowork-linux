@@ -30,14 +30,15 @@ function createPackedStub(t) {
 // Runs `call` against the stub with execFile replaced by a recorder. Every
 // command listed in `failing` reports an error to its callback, as a missing
 // or refusing tool would. Prints the recorded calls as JSON.
-function runWithRecordedExecFile(tempRoot, modulePath, failing, call) {
+function runWithRecordedExecFile(tempRoot, modulePath, failing, call, stderr = '') {
   const script = `
     const childProcess = require('child_process');
     const calls = [];
     const failing = new Set(${JSON.stringify(failing)});
     childProcess.execFile = (command, args, callback) => {
       calls.push({ command, args });
-      setImmediate(() => callback(failing.has(command) ? new Error(command + ' failed') : null));
+      setImmediate(() => callback(
+        failing.has(command) ? new Error(command + ' failed') : null, '', ${JSON.stringify(stderr)}));
     };
     const addon = require(${JSON.stringify(modulePath)});
     Promise.resolve(${call}).then((result) => {
@@ -91,6 +92,18 @@ test('revealFile opens the containing folder when no FileManager1 service answer
   // dbus-send only reports a missing service when it waits for the reply.
   assert.ok(calls[0].args.includes('--print-reply'));
   assert.deepEqual(calls[1].args, [fs.realpathSync(tempRoot)]);
+});
+
+test('revealFile leaves a slow file manager to finish on its own', (t) => {
+  const { tempRoot, modulePath } = createPackedStub(t);
+  const target = path.join(tempRoot, 'notes.md');
+  fs.writeFileSync(target, 'x');
+
+  const { calls } = runWithRecordedExecFile(
+    tempRoot, modulePath, ['dbus-send'], `addon.desktop.revealFile(${JSON.stringify(target)})`,
+    'Error org.freedesktop.DBus.Error.NoReply: Did not receive a reply.\n');
+
+  assert.deepEqual(calls.map((c) => c.command), ['dbus-send'], 'xdg-open would open a second window');
 });
 
 test('revealFile keeps a path with commas a single ShowItems item', (t) => {
