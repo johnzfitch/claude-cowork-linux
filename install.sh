@@ -124,10 +124,25 @@ pkg_for_cmd() {
             fi
             ;;
         *:bwrap) echo "bubblewrap" ;;
+        apt:notify-send) echo "libnotify-bin" ;;
+        zypper:notify-send) echo "libnotify-tools" ;;
+        *:notify-send) echo "libnotify" ;;
         zypper:node) echo "nodejs-default" ;;
         *:node) echo "nodejs" ;;
         nix:npm) echo "nodejs" ;;   # nixpkgs bundles npm with nodejs
         *) echo "$cmd" ;;   # git, npm, curl, zstd map 1:1
+    esac
+}
+
+# The command that installs a tool here, for messages. Never run by the script.
+install_hint() {
+    local mgr pkg
+    mgr=$(detect_pkg_manager)
+    pkg=$(pkg_for_cmd "$mgr" "$1")
+    case "$mgr" in
+        apt|dnf|zypper) echo "sudo $mgr install $pkg" ;;
+        pacman) echo "sudo pacman -S $pkg" ;;
+        *) echo "the $pkg package" ;;
     esac
 }
 
@@ -329,11 +344,7 @@ install_dependencies() {
     node_version=$(node --version | sed 's/v//' | cut -d. -f1)
     if [[ "$node_version" -lt 18 ]]; then
         if [[ "$(detect_pkg_manager)" == "zypper" ]]; then
-            log_error "Node.js 18+ required, found v$node_version"
-            log_info "On openSUSE Leap, add the NodeJS community repository:"
-            log_info "  sudo zypper ar https://download.opensuse.org/repositories/devel:/languages:/nodejs/openSUSE_Leap_\$(. /etc/os-release && echo \$VERSION_ID)/ nodejs-community"
-            log_info "  sudo zypper refresh && sudo zypper install nodejs20 npm20"
-            die "Then re-run this installer."
+            log_info "openSUSE Leap packages a newer Node.js: sudo zypper install nodejs22 npm22"
         fi
         die "Node.js 18+ required, found v$node_version"
     fi
@@ -1744,13 +1755,7 @@ doctor() {
         ok=$((ok + 1))
     else
         log_warn "notify-send: not found (desktop notifications won't work)"
-        log_info "  Install: sudo $(detect_pkg_manager) install $(
-            case "$(detect_pkg_manager)" in
-                apt) echo "libnotify-bin" ;;
-                zypper) echo "libnotify-tools" ;;
-                *) echo "libnotify" ;;
-            esac
-        )"
+        log_info "  Install: $(install_hint notify-send)"
         warn=$((warn + 1))
     fi
 

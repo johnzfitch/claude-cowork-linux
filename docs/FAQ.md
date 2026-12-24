@@ -525,10 +525,9 @@ sudo zypper install libnotify-tools
 <summary><strong>openSUSE notes</strong></summary>
 
 - **7-Zip**: Tumbleweed and Slowroll package it as `7zip`, Leap only as `p7zip`. `install.sh` picks whichever exists.
-- **Node.js**: `nodejs-default` on Leap 15.6 is Node 16, too old for the installer (18+). Add the community repository and install a newer release; the installer prints these commands when it finds an old Node on openSUSE:
+- **Node.js**: current `asar` and Electron releases need Node.js 22.12 or newer. If `nodejs-default` on Leap is older, install the versioned packages from the standard repositories:
   ```bash
-  sudo zypper ar https://download.opensuse.org/repositories/devel:/languages:/nodejs/openSUSE_Leap_$(. /etc/os-release && echo $VERSION_ID)/ nodejs-community
-  sudo zypper refresh && sudo zypper install nodejs20 npm20
+  sudo zypper install nodejs22 npm22
   ```
 - **npm** must be installed explicitly; `nodejs-default` does not always pull it in.
 - **KDE Wallet**: `kwalletd6` exposes `org.freedesktop.secrets`, so the launcher uses the keyring instead of `--password-store=basic`.

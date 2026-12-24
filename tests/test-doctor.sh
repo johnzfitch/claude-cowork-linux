@@ -213,6 +213,14 @@ assert_eq "$(pkg_for_cmd zypper 7z)" "p7zip" "zypper has no 7zip (Leap): p7zip"
 rm -f "$FAKE_BIN/zypper"
 assert_eq "$(pkg_for_cmd apt 7z)" "p7zip-full" "other package managers are unchanged"
 
+# Install hints must be commands that work on the distro they are shown on.
+hint_on() { ( eval "detect_pkg_manager() { echo '$1'; }"; install_hint notify-send ); }
+assert_eq "$(hint_on apt)" "sudo apt install libnotify-bin" "install hint: apt"
+assert_eq "$(hint_on pacman)" "sudo pacman -S libnotify" "install hint: pacman"
+assert_eq "$(hint_on dnf)" "sudo dnf install libnotify" "install hint: dnf"
+assert_eq "$(hint_on zypper)" "sudo zypper install libnotify-tools" "install hint: zypper"
+assert_eq "$(hint_on unknown)" "the libnotify package" "install hint: no known package manager"
+
 # notify-send is optional: a missing one is a warning naming the package.
 if command -v notify-send >/dev/null 2>&1; then
     report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
