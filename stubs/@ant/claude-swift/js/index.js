@@ -992,8 +992,11 @@ class SwiftAddonStub extends EventEmitter {
             // dbus-send splits array:string: at commas and pathToFileURL leaves
             // them as-is, so encode them to keep the path one single item.
             const itemUri = require('url').pathToFileURL(hostPath).href.replace(/,/g, '%2C');
+            // Without --print-reply dbus-send exits 0 even when no file manager
+            // provides the service, and the xdg-open fallback would never run.
             execFile('dbus-send', [
-              '--session', '--dest=org.freedesktop.FileManager1',
+              '--session', '--print-reply', '--reply-timeout=5000',
+              '--dest=org.freedesktop.FileManager1',
               '--type=method_call', '/org/freedesktop/FileManager1',
               'org.freedesktop.FileManager1.ShowItems',
               'array:string:' + itemUri, 'string:',

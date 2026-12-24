@@ -88,6 +88,8 @@ test('revealFile opens the containing folder when no FileManager1 service answer
     tempRoot, modulePath, ['dbus-send'], `addon.desktop.revealFile(${JSON.stringify(target)})`);
 
   assert.deepEqual(calls.map((c) => c.command), ['dbus-send', 'xdg-open']);
+  // dbus-send only reports a missing service when it waits for the reply.
+  assert.ok(calls[0].args.includes('--print-reply'));
   assert.deepEqual(calls[1].args, [fs.realpathSync(tempRoot)]);
 });
 
