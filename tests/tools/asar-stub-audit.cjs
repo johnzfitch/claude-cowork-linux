@@ -66,6 +66,7 @@ function expandAliases(source, seeds) {
   let grew = true;
   while (grew) {
     grew = false;
+    const known = new RegExp(`(?<![\\w$.])(?:${[...aliases].map(escapeRegExp).join('|')})\\(`);
     for (const declaration of declarations) {
       const name = declaration[1];
       if (aliases.has(name)) {
@@ -75,8 +76,7 @@ function expandAliases(source, seeds) {
       const rest = source.slice(start, start + BODY_WINDOW);
       const nextFunction = rest.indexOf('function ');
       const body = nextFunction === -1 ? rest : rest.slice(0, nextFunction);
-      const callsAlias = [...aliases].some((alias) => new RegExp(`(?<![\\w$.])${escapeRegExp(alias)}\\(`).test(body));
-      if (callsAlias) {
+      if (known.test(body)) {
         aliases.add(name);
         grew = true;
       }
@@ -151,11 +151,15 @@ function findSwiftLoaders(sources) {
  */
 function calleePattern(file, loaders) {
   const alternatives = [];
+  const anyOf = (names) => `(?:${[...names].map(escapeRegExp).join('|')})`;
   const own = loaders.local.get(file);
   if (own !== undefined) {
-    own.forEach((name) => alternatives.push(`(?<![\\w$.])${escapeRegExp(name)}`));
+    alternatives.push(`(?<![\\w$.])${anyOf(own)}`);
   }
-  loaders.exported.forEach((name) => alternatives.push(`[\\w$]+\\.${escapeRegExp(name)}`));
+  if (loaders.exported.size > 0) {
+    // The lookbehind keeps this linear on long word runs (embedded base64).
+    alternatives.push(`(?<![\\w$])[\\w$]+\\.${anyOf(loaders.exported)}`);
+  }
   return alternatives.length === 0 ? '' : `(?:${alternatives.join('|')})`;
 }
 
