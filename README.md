@@ -78,7 +78,7 @@ Run `claude-desktop --doctor` after installing to check your environment.
 ## ![](.github/assets/icons/checkbox-24x24.png) Requirements
 
 - **Linux x86_64**
-- **Node.js 18+** and npm
+- **Node.js 22.12+** and npm. Ubuntu 24.04 and Debian 12 package Node 18, which cannot run the current `asar` or download Electron. An older Node (18+) is enough if working copies of both are already installed.
 - **Electron** (system package or npm global)
 - **asar** (`npm install -g @electron/asar`)
 - **7-Zip** (`p7zip`, or `7zip` on openSUSE) to unpack the macOS archive

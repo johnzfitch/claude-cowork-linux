@@ -83,6 +83,10 @@ jobs:
       # command refused (no bubblewrap 0.10+, Landlock or python3).
       - name: Doctor bridge checks
         run: bash tests/test-doctor.sh
+      # npm installs asar and electron on a Node.js neither supports, and says
+      # nothing: asar crashes on start, electron has no binary.
+      - name: Installer npm tool checks
+        run: bash tests/test-npm-tools.sh
 
       # The AUR package's root-owned Helpers/disclaimer is the one exec path the
       # in-process exec-capability registry does not mediate, so it must stay

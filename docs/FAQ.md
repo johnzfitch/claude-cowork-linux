@@ -7,7 +7,7 @@ Commands below assume an `install.sh` install: the launcher is `claude-desktop` 
 <details>
 <summary><strong>Which distros are supported?</strong></summary>
 
-`install.sh` installs missing packages with apt, pacman, dnf or zypper (it also knows `nix-env`, but NixOS should use the flake, below). It needs git, 7z, Node.js 18+ with npm, bubblewrap, curl and zstd from your distro, installs `electron` and `asar` with npm into `~/.local` if they are missing, and needs Python 3 for the Cowork patch (see "Do I need Python?"). The AUR package and the Nix flake are built for x86_64 only.
+`install.sh` installs missing packages with apt, pacman, dnf or zypper (it also knows `nix-env`, but NixOS should use the flake, below). It needs git, 7z, Node.js 22.12+ with npm, bubblewrap, curl and zstd from your distro, installs `electron` and `asar` with npm into `~/.local` if they are missing, and needs Python 3 for the Cowork patch (see "Do I need Python?"). The AUR package and the Nix flake are built for x86_64 only.
 
 Reported working, each against a specific Claude Desktop build (see [COMPAT.md](../COMPAT.md) for which): Arch Linux (Hyprland), openSUSE, Manjaro (Cinnamon/X11), CachyOS (KDE Plasma/Wayland), Arch with the AUR package (KDE Plasma/Wayland), Fedora 44 (GNOME Wayland), Ubuntu 24.04, and Ubuntu under WSL2 with WSLg.
 
@@ -775,6 +775,7 @@ It checks the following:
 
 - Required binaries: git, 7z, node, npm, electron, asar, bwrap, curl, zstd.
 - Node.js 18 or newer.
+- That `asar` runs and that npm's Electron package has its binary. Current releases of both need Node.js 22.12 or newer.
 - Electron's shared libraries, by running `ldd` on the npm build.
 - The Claude CLI.
 - The `/sessions` symlink, which is optional.
