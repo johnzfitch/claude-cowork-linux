@@ -142,13 +142,16 @@ function defaultRequestSync(request) {
     stdout = execFileSync('curl', buildCurlRequestArgs(request), {
       encoding: 'utf8',
       input: buildCurlConfig(request),
+      // By default a child's stderr is copied to ours, and ours is the app log.
+      stdio: ['pipe', 'pipe', 'pipe'],
       timeout: (CURL_MAX_TIME_SECONDS + 2) * 1000,
     });
   } catch (error) {
     // execFileSync's message repeats the command line and curl's stderr;
-    // keep only the exit status so nothing of the request reaches a log.
-    const status = error && Number.isInteger(error.status) ? error.status : 'none';
-    throw new Error('curl request failed (exit ' + status + ')');
+    // keep only the exit status, or the system error code when curl never
+    // exited (ENOENT, ETIMEDOUT), so nothing of the request reaches a log.
+    const reason = Number.isInteger(error.status) ? 'exit ' + error.status : error.code;
+    throw new Error('curl request failed (' + (reason || 'unknown') + ')');
   }
 
   // Split response body and status code

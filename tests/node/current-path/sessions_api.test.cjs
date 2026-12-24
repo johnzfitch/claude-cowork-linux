@@ -366,3 +366,20 @@ test('a failed curl reports only its exit status', () => {
   assert.match(result.error, /^POST \/v1\/sessions: curl request failed \(exit \d+\)$/);
   assert.ok(!result.error.includes('secret-token'));
 });
+
+// execFileSync copies a child's stderr to ours unless told not to, and drops
+// the reason when curl never ran.
+test('a failed curl prints nothing and a missing one is named', () => {
+  const script = `
+    const { createSessionsApi } = require(${JSON.stringify(require.resolve('../../../stubs/cowork/sessions_api.js'))});
+    const api = createSessionsApi({ baseUrl: 'http://127.0.0.1:9', authToken: 'sk-ant-oat01-secret-token' });
+    const refused = api.requestJson('GET', '/x').error;
+    process.env.PATH = '/nonexistent';
+    console.log(JSON.stringify([refused, api.requestJson('GET', '/x').error]));
+  `;
+  const child = require('child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' });
+  const [refused, missing] = JSON.parse(child.stdout);
+  assert.match(refused, /\(exit \d+\)$/);
+  assert.match(missing, /\(ENOENT\)$/);
+  assert.equal(child.stderr, '');
+});
