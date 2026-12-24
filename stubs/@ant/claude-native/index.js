@@ -286,6 +286,170 @@ function get_app_info_for_file(filePath) {
 }
 
 // ============================================================
+// Process memory footprints (asar 2.9939.x process-memory sampler)
+//
+// The app calls readProcessFootprints(pids) and chains .finally()/.catch()
+// on the result, so it must return a Promise. The resolved array is indexed
+// by position against `pids`; each slot is
+// { footprintBytes, commitBytes, creationTime } or null when unreadable.
+// It never rejects: a rejection nulls the whole batch app-side.
+//
+// footprintBytes ~ macOS phys_footprint: private anonymous resident memory
+// plus swapped-out pages (RssAnon + VmSwap from /proc/<pid>/status). VmRSS
+// is deliberately not used — the app already gets rssBytes from ps.
+// commitBytes is a Windows commit-charge concept; null (the app treats null
+// as "absent"). creationTime is left null: readProcessCreationTime is not
+// provided, so the app's pid-reuse check stays disarmed either way.
+// ============================================================
+
+function readProcessFootprint(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return null;
+  let status;
+  try {
+    status = fs.readFileSync('/proc/' + pid + '/status', 'utf8');
+  } catch (_) {
+    return null;
+  }
+  const kb = (field) => {
+    const m = status.match(new RegExp('^' + field + ':\\s+(\\d+)\\s+kB', 'm'));
+    return m ? Number(m[1]) : null;
+  };
+  const rssAnonKb = kb('RssAnon');
+  if (rssAnonKb === null) return null; // kernel thread or pre-4.5 kernel
+  const swapKb = kb('VmSwap') || 0;
+  return {
+    footprintBytes: (rssAnonKb + swapKb) * 1024,
+    commitBytes: null,
+    creationTime: null,
+  };
+}
+
+function readProcessFootprints(pids) {
+  const list = Array.isArray(pids) ? pids : [];
+  return Promise.resolve(list.map((pid) => readProcessFootprint(pid)));
+}
+
+// ============================================================
+// Code signature verification (asar 5.x)
+//
+// Reached as maybeGetClaudeNative()?.verifyCodeSignature(path[, _, pkg]) --
+// only the getter is optional, so a missing member threw. Two consumers:
+//   - the updater chains .catch() on the RESULT, so this must return a Promise;
+//     it accepts only { ok: true, signerSha256 } from a known signer;
+//   - the in-app browser's native-messaging host check (platform hard-coded
+//     "darwin", so it runs here) falls back to { ok: false, error:
+//     "unavailable" } itself when there is no verdict, and refuses the host.
+// There is no code-signing authority to ask on Linux, so this FAILS CLOSED with
+// exactly that fallback verdict: never ok, no signerSha256, no numeric status
+// (looked up in a per-platform table), never "timeout" (which starts a retry
+// backoff), and it never throws or rejects.
+// ============================================================
+
+function verifyCodeSignature(_filePath, _options, _packageName) {
+  return Promise.resolve({ ok: false, error: 'unavailable' });
+}
+
+// ============================================================
+// Optional add-on calls (asar 19.x)
+//
+// Reached as LOADER()?.NAME(...), where LOADER is the bundle's lazy native
+// loader -- `is` in the main chunks, re-exported as `Vwn` and friends, `un` in
+// heavyWorkWorker -- which returns null when the add-on is absent (the off-mac
+// case), so the optional chain yields undefined. Because this stub module IS
+// present, every member it lacked threw instead, from "Something went wrong"
+// on sending a Code message (getFrontmostAppInfo) to unhandled rejections at
+// launch. Each one in OPTIONAL_ADDON_CALLS returns undefined: exactly what
+// the absent add-on gives. Four do not, because their callers use the result
+// itself: three answer [] and readMacSessionState answers null (both below).
+//
+// How the list was derived (asar 19.39161.7), to redo on a new asar: take
+// every `X()?.NAME(` call in .vite/build where X is one of the native loaders
+// above and NAME is an export string of the macOS claude-native-binding.node
+// (read with `strings`, never loaded), minus what this stub already exports.
+// Before adding a name, grep for a `typeof ....NAME` capability check and
+// read what the caller does with the result: undefined is only right where
+// the result itself is optional-chained or ??-defaulted. Two shapes are not:
+// readMacSessionState (null, see below) and the three that are used as
+// arrays (OPTIONAL_ADDON_ARRAY_CALLS). Do NOT add
+// treeFill or copyWake: the bundle tests them with typeof to decide whether
+// a whole native family is available (defining one makes the rest of that
+// unimplemented family mandatory). cloneAt and swapAt stay absent too: every
+// caller is typeof-guarded or catches and falls back (a plugin copy falls
+// back to a link), or is win32/VM-only.
+// ============================================================
+
+const OPTIONAL_ADDON_CALLS = [
+  // macOS UI / window / input
+  'keepMenuKey', 'setMacDataFolderOpen', 'setMacPagePrintGuard', 'setMacPageMenuGuard',
+  'setFolderUploadGuard', 'readyMacFilePanel', 'allowMacPagePrint', 'answerFolderUpload',
+  'canRestoreWindowUnseen', 'cuSetSystemPointerHidden', 'currentInputAgeMs',
+  'freeMacWindowBuffers', 'getFrontmostAppInfo', 'getWindowSpaceId', 'isOtherAppFullscreen',
+  'keepWindowShown', 'readMacClipboardCounts', 'readMacLauncher', 'readMacPlatformUuid',
+  'restoreWindowToFullScreen', 'restoreWindowToSpace',
+  'sendMacPagePrintEvent', 'setMacCoveredCheck', 'setMacFilePanelGuard', 'setMacLowMemoryPause',
+  'setMacPanelFolderLook', 'setMacTextLookupMode', 'takeMacTextLookupTimes', 'windowUncoveredShare',
+  'allowMacPagePicker', 'sendMacPagePickerEvents',
+  'getDisplayUuid', 'isSpeakerMuted', 'keepWindowInCycle', 'lockScreen', 'watchPlayingSound', // 19.56994.1
+  // process / file / diagnostics
+  'contentVersionAt', 'contentVersionOf', 'cpuLacksSse42', 'endChildIfSuspended', 'exitWithin',
+  'lockFile', 'parsePlistValue', 'processImagePagesInUse', 'readProcessImageAhead',
+  'umberFinchNow', 'changeMark', 'changesSince',
+  // Windows-only
+  'isWindowsTokenElevated', 'shortPathName',
+];
+const macOnlyAddonCalls = {};
+for (const name of OPTIONAL_ADDON_CALLS) {
+  macOnlyAddonCalls[name] = function () { return undefined; };
+}
+
+// Reached through the loader too, but the RESULT is used as an array without
+// a guard of its own, so undefined would throw where the absent add-on (a null
+// loader) never gets that far:
+//   enumRegistrySubkeys / enumRegistryValues -- for-of, .includes, .flatMap and
+//     `LOADER()?.enumRegistryValues(...).find(...)` (one site with no try);
+//   readThreadWaits -- `[a, b, c] = await LOADER().readThreadWaits([...])`.
+// A fresh empty array, returned synchronously (the registry sites do not
+// await; `await []` serves the thread-wait sites), means "nothing found".
+const OPTIONAL_ADDON_ARRAY_CALLS = [
+  'enumRegistrySubkeys', 'enumRegistryValues', 'readThreadWaits',
+];
+for (const name of OPTIONAL_ADDON_ARRAY_CALLS) {
+  macOnlyAddonCalls[name] = function () { return []; };
+}
+
+// readMacSessionState() answers null, not undefined. Two consumers (19.x):
+//   - the screen-lock check (7 call sites in 19.39161.7: global shortcuts,
+//     Quick Entry, the dictation hotkey, the caps-lock trigger, ...) reads it as
+//       e = LOADER(); return !e || typeof e.readMacSessionState != "function"
+//         ? null : e.readMacSessionState()
+//     and then tests `=== null` ("could not read: treat the session as
+//     locked") before dereferencing `.hasSessionDictionary` -- undefined
+//     passes that test and throws a TypeError in every one of them. null is
+//     exactly what the probe returns when the add-on is absent.
+//   - telemetry reads `LOADER()?.readMacSessionState()?.onConsole`, which
+//     needs the member to exist and gives undefined for null.
+macOnlyAddonCalls.readMacSessionState = function () { return null; };
+
+// Work the add-on would carry out, whose callers take any answer as "done":
+// the device registry reads `await LOADER()?.hardwareKeyGetOrCreate(...)` as a
+// key that now exists. These reject, so nothing is ever reported as created,
+// signed, attested, shared or removed. The key calls need their own message:
+// the registry maps the "hardwareKeyUnavailable:" prefix to "no_tpm" (a device
+// without a hardware key) and fails the device lookup on any other. The others
+// lead with the errno, which their callers parse out of the message.
+function rejectOnLinux(message) {
+  return () => Promise.reject(Object.assign(new Error(message), { code: 'ENOSYS' }));
+}
+for (const name of ['hardwareKeyGetOrCreate', 'hardwareKeySign']) {
+  macOnlyAddonCalls[name] = rejectOnLinux('hardwareKeyUnavailable: no hardware-backed key store on Linux');
+}
+for (const name of [
+  'attestedMachRequest', 'heldBlocksAt', 'materializeDatalessFile', 'removeTreeAt', 'shareBlocksAt',
+]) {
+  macOnlyAddonCalls[name] = rejectOnLinux('ENOSYS: not available on Linux');
+}
+
+// ============================================================
 // Module initialization
 // ============================================================
 
@@ -322,6 +486,15 @@ module.exports = {
   writeRegistryValue: write_registry_value,
   get_app_info_for_file,
   getAppInfoForFile: get_app_info_for_file,
+
+  // Process memory sampler
+  readProcessFootprints,
+
+  // Code signature verification (asar 5.x): always "unavailable", fails closed
+  verifyCodeSignature,
+
+  // optional add-on calls (asar 19.x): answer as the absent add-on would
+  ...macOnlyAddonCalls,
 
   // safe-fs containment API (asar 1.22209.x): openRootDir + *Beneath ops.
   ...safeFs,

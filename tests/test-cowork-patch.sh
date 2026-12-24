@@ -75,6 +75,7 @@ function wrapSpawn(t){return process.platform!=="darwin"?t:{cmd:rpt(),args:[t.cm
 const res=kk.app.isPackaged?process.resourcesPath:someFallback;
 const host=kk.app.isPackaged?jn.join(process.resourcesPath,"app.asar","mcp-runtime","nodeHost.js"):jn.join(kk.app.getAppPath(),"nodeHost.js");
 function Ce(e){let t=process.platform==="darwin"?/^\/(net|home)(\/|$)/:/^\/net(\/|$)/;return[e,F(e)].filter(x=>x!==null).some(x=>t.test(S(x)))}
+var SLe=sa.O_NOFOLLOW??0,CLe=process.platform==="darwin"?536870912:SLe;
 async function mkSock(u,o){if(o?.forceWs||!fJ9()){return new WsTr(new sw.default(u))}return new NetTr(new q7.net.WebSocket(u))}
 class BridgeConn{wantedTransport(){return fJ9()&&!this.forceWsTransport?"net":"ws"}}
 EOF
@@ -109,6 +110,7 @@ const res=T.app.isPackaged?process.resourcesPath:someFallback;
 function c(e,t){let n=i.app.isPackaged?r.default.join(process.resourcesPath,`app.asar`):i.app.getAppPath();return r.default.join(n,`.vite`)}
 function v(){return o.default.join(process.resourcesPath,`app.asar`,`.vite`,`build`,`shell-path-worker`,`shellPathWorker.js`)}
 function Ce(e){let t=process.platform===`darwin`?/^\/(net|home)(\/|$)/:/^\/net(\/|$)/;return[e,F(e)].filter(x=>x!==null).some(x=>t.test(S(x)))}
+var SLe=sa.O_NOFOLLOW??0,CLe=process.platform===`darwin`?536870912:SLe;
 async function mkSock(u,o){if(o?.forceWs||!fJ9()){return new WsTr(new sw.default(u))}return new NetTr(new q7.net.WebSocket(u))}
 class BridgeConn{wantedTransport(){return fJ9()&&!this.forceWsTransport?`net`:`ws`}}
 EOF
@@ -148,6 +150,23 @@ refute_grep  "$CHUNK" 'error:`Unsupported platform'    "return-style platform ga
 assert_grep  "$CHUNK" 'cowork-automount-patched'       "automount marker present"
 refute_grep  "$CHUNK" 'net\|home'                      "automount: darwin branch (/home) removed"
 assert_grep  "$CHUNK" 'let t=/\^\\/net'                 "automount: /net branch survives -- still refused"
+# No-follow open flag. `CLe=process.platform==="darwin"?536870912:SLe` picks macOS
+# O_NOFOLLOW_ANY (0x20000000) under the darwin spoof; Linux ignores that bit, so
+# the bundle's fs.open would follow symlinks. The patch keeps the Linux operand.
+assert_grep  "$CHUNK" 'cowork-nofollow-patched'        "nofollow marker present"
+refute_grep  "$CHUNK" '536870912'                      "nofollow: macOS O_NOFOLLOW_ANY constant removed"
+assert_grep  "$CHUNK" 'CLe=SLe;'                       "nofollow: flag is the Linux O_NOFOLLOW operand"
+cp "$CHUNK" "$TMP/nofollow-before.js"
+python3 "$REPO_ROOT/enable-cowork.py" "$CHUNK" >/dev/null 2>&1
+if cmp -s "$CHUNK" "$TMP/nofollow-before.js"; then pass "nofollow: second run changes nothing"; else fail "nofollow: second run changes nothing"; fi
+# Minified identifiers can start with `$` (validators already do, see the
+# header). A \w-only pattern skipped such a site and left O_NOFOLLOW_ANY active.
+DOLLAR_NOFOLLOW="$TMP/index.chunk-D0llarNf.js"
+printf 'var $Le=sa.O_NOFOLLOW??0,C$e=process.platform==="darwin"?536870912:$Le;\n' > "$DOLLAR_NOFOLLOW"
+python3 "$REPO_ROOT/enable-cowork.py" "$DOLLAR_NOFOLLOW" >/dev/null 2>&1
+assert_grep  "$DOLLAR_NOFOLLOW" 'cowork-nofollow-patched'   "nofollow (\$ names): marker present"
+refute_grep  "$DOLLAR_NOFOLLOW" '536870912'                 "nofollow (\$ names): macOS O_NOFOLLOW_ANY constant removed"
+assert_grep  "$DOLLAR_NOFOLLOW" 'C\$e=\$Le;'                "nofollow (\$ names): flag is the Linux O_NOFOLLOW operand"
 assert_parses "$CHUNK" "chunk parses after enable-cowork.py"
 
 # Exit-code contract that install.sh apply_patches relies on to log success
@@ -544,6 +563,8 @@ assert_grep "$BTCHUNK" 'startsWith\("file://"\)'                    "backtick: I
 refute_grep "$BTCHUNK" 'error:`Unsupported platform'                 "backtick: return-style platform gate neutralized"
 refute_grep "$BTCHUNK" 'net\|home'                                   "backtick: automount darwin branch removed"
 assert_grep "$BTCHUNK" 'let t=/\^\\/net'                              "backtick: automount /net branch survives"
+refute_grep "$BTCHUNK" '536870912'                                   "backtick: nofollow macOS constant removed"
+assert_grep "$BTCHUNK" 'CLe=SLe;'                                    "backtick: nofollow flag is the Linux operand"
 assert_parses "$BTCHUNK" "backtick: chunk parses after enable-cowork.py"
 
 # The fixture above is found via the exact `ke()` entry in KNOWN_PATTERNS, so it
@@ -678,11 +699,13 @@ fi
 # The corruption guard must actually fire, on stderr, without changing the
 # exit code — both callers read non-zero as "no platform gate here", so failing
 # that way would hide the corruption instead of surfacing it.
+# The fixture parses until a pass breaks it: `return` is not allowed in a static
+# block, and that is what the throw becomes.
 BADJS="$TMP/unparseable.js"
 cat > "$BADJS" <<'EOF'
 "use strict";
 function ke(){let t=process.platform;if(t!==`darwin`&&t!==`win32`)return{status:`unsupported`,reason:`nope`};return{status:`supported`}}
-function oops(){ return 1)  }
+class Oops{static{throw Error(`Unsupported platform: x`)}}
 EOF
 BADERR="$(python3 "$REPO_ROOT/enable-cowork.py" "$BADJS" 2>&1 >/dev/null)"
 BADRC=$?
@@ -697,6 +720,49 @@ if [[ "$BADRC" -eq 0 ]]; then
   pass "corruption guard leaves the exit-code contract alone"
 else
   fail "corruption guard changed the exit code (callers read non-zero as 'no gate here')"
+fi
+
+# 19.x chunks use `using`, which Node 22 rejects unpatched too. That is not
+# corruption, and saying "do not ship it" for it sent people looking for one.
+FUTUREJS="$TMP/future-syntax.js"
+cat > "$FUTUREJS" <<'EOF'
+function ke(){let t=process.platform;if(t!==`darwin`&&t!==`win32`)return{status:`unsupported`,reason:`nope`};return{status:`supported`}}
+function n(){syntax from the future;}
+EOF
+FUTUREOUT="$(python3 "$REPO_ROOT/enable-cowork.py" "$FUTUREJS" 2>&1)"
+if [[ "$HAVE_NODE" -eq 0 ]]; then
+  skip "a file node cannot read unpatched is not called corrupt (node not installed)"
+elif [[ "$FUTUREOUT" == *"Syntax check skipped"* && "$FUTUREOUT" != *"not valid JavaScript"* ]]; then
+  pass "a file node cannot read unpatched is not called corrupt"
+else
+  fail "a file node cannot read unpatched is not called corrupt"
+fi
+
+# --batch: same files, same bytes, same exit code as one run per file.
+BATCH="$TMP/batch"; mkdir -p "$BATCH/one" "$BATCH/all"
+cat > "$BATCH/one/index.chunk-GATE0000.js" <<'EOF'
+function ke(){let t=process.platform;if(t!==`darwin`&&t!==`win32`)return{status:`unsupported`,reason:`nope`};return{status:`supported`}}
+EOF
+echo 'let a=process.platform==="darwin"?536870912:n;' > "$BATCH/one/index.chunk-FLAG0000.js"
+echo '"use strict";' > "$BATCH/one/index.js"
+cp "$BATCH/one/"* "$BATCH/all/"
+for f in "$BATCH/one/"*; do python3 "$REPO_ROOT/enable-cowork.py" "$f" --sweep >/dev/null 2>&1; done
+BATCHOUT="$(python3 "$REPO_ROOT/enable-cowork.py" --batch "$BATCH/all/"* 2>&1)"; BATCHRC=$?
+if [[ "$BATCHRC" -eq 0 ]] && diff -r "$BATCH/one" "$BATCH/all" >/dev/null; then
+  pass "--batch patches what one run per file patches"
+else
+  fail "--batch patches what one run per file patches (rc=$BATCHRC)"
+fi
+if [[ "$BATCHOUT" == *"SUCCESS"* && "$BATCHOUT" != *"ERROR"* ]]; then
+  pass "--batch does not report the expected misses"
+else
+  fail "--batch does not report the expected misses"
+fi
+if BATCHOUT="$(python3 "$REPO_ROOT/enable-cowork.py" --batch "$BATCH/all/index.js" 2>&1)" ||
+   [[ "$BATCHOUT" != *"Platform-gate function not found in any"* ]]; then
+  fail "--batch says so and exits non-zero when no file holds the gate"
+else
+  pass "--batch says so and exits non-zero when no file holds the gate"
 fi
 
 # The shared patch passes against the same shapes.
@@ -995,6 +1061,239 @@ if [[ -n "$_sync_line" && -n "$_key_line" && "$_sync_line" -lt "$_key_line" ]]; 
   pass "aur-publish.yml reports drift before the key check can abort the job"
 else
   fail "aur-publish.yml must report drift before the key check aborts the job"
+fi
+
+# ---------------------------------------------------------------------------
+section "9. the disclaimer wrap stays in the bundle"
+# ---------------------------------------------------------------------------
+# The exec capability registry only sees what the bundle routes through its
+# disclaimer wrap, and stubs/cowork/spawn_gate.js unwraps it in every process.
+# A pass that makes a worker spawn directly, or that turns the 19.x reroute hook
+# off, takes those spawns past the registry. Shapes from 19.39161.7.
+WBUILD="$TMP/wrapkept"
+mkdir -p "$WBUILD/heavy-work-worker"
+cat > "$WBUILD/heavy-work-worker/heavyWorkWorker.js" <<'EOF'
+"use strict";let t={default:require("path")};
+function w(){{let e=t.default.dirname(process.resourcesPath);return t.default.join(e,"Helpers","disclaimer")}}
+function Bt(){return w()}function Ut(e,t,n=Bt()){if(!n){return{cmd:e.cmd,args:e.args}}return{cmd:n,args:["--",e.cmd,...e.args]}}
+hook({asynchronous:t,synchronous:process.binding("spawn_sync")},{helper:w(),bundle:t.default.resolve(process.resourcesPath,"../..")});
+EOF
+sed 's/Bt/Tt/g' "$WBUILD/heavy-work-worker/heavyWorkWorker.js" > "$WBUILD/index.pre.js"
+cp -r "$WBUILD" "$TMP/wrapkept.orig"
+( . "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; patch_index_apply_all "$WBUILD" ) >/dev/null 2>&1
+if diff -r "$WBUILD" "$TMP/wrapkept.orig" >/dev/null; then
+  pass "the passes leave the wrap and the reroute hook alone"
+else
+  fail "a pass changed the wrap: $(diff -r "$WBUILD" "$TMP/wrapkept.orig" | head -5)"
+fi
+
+# ---------------------------------------------------------------------------
+section "10. claude-ui:// origin validators -> packaged semantics (19.x+)"
+# ---------------------------------------------------------------------------
+# Internal windows load claude-ui://bundle/...; two main-process validators
+# accept that origin only when app.isPackaged===!0 and accept any localhost
+# page when isPackaged===!1. This launcher runs unpackaged, so the pass drops
+# the isPackaged condition from the claude-ui clause and the localhost clause
+# entirely. Shapes verbatim from 19.39161.7 (jMe in the gate chunk, the
+# LocalExecConsent validator `h`), identifiers rotated; the fixture is
+# runnable, so the test checks the validators' answers, not just the text.
+if grep -qF 'cowork-claude-ui-origin-patched' "$SHARED"; then
+  pass "patch-index.sh carries the claude-ui origin pass"
+else
+  fail "patch-index.sh carries the claude-ui origin pass"
+fi
+CBUILD="$TMP/claudeui"
+mkdir -p "$CBUILD"
+echo '"use strict";' > "$CBUILD/index.js"
+CCHUNK="$CBUILD/index.chunk-Cu1ui0ri.js"
+cat > "$CCHUNK" <<'EOF'
+"use strict";
+var u$={app:{isPackaged:false}};
+function j$e(e){if(!e.senderFrame||!e.senderFrame.url)return!1;let t;try{t=new URL(e.senderFrame.url)}catch{return!1}return e.senderFrame?.parent===null&&(t.hostname==="localhost"&&u$.app.isPackaged===!1||(t.origin==="null"||t.origin===null?`${t.protocol}//${t.host}`:t.origin)==="claude-ui://bundle"&&u$.app.isPackaged===!0||(t.origin==="null"||t.origin===null?`${t.protocol}//${t.host}`:t.origin)==="app://localhost")}
+function h(e){let t=new URL(e.senderFrame.url);return e.senderFrame?.parent===null&&(t.hostname===`localhost`&&u$.app.isPackaged===!1||(t.origin==="null"||t.origin===null?`${t.protocol}//${t.host}`:t.origin)===`claude-ui://bundle`&&u$.app.isPackaged===!0)}
+var decoy=u$.app.isPackaged===!0;
+const f=(url,parent=null)=>({senderFrame:{url,parent}});
+process.stdout.write(JSON.stringify([j$e(f("claude-ui://bundle/about/a.html")),j$e(f("http://localhost:3000/")),j$e(f("claude-ui://bundle/x",{})),j$e(f("https://evil.example/")),h(f("claude-ui://bundle/c.html")),h(f("http://localhost/"))]));
+EOF
+COUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$CBUILD" ) 2>&1 )"
+refute_grep "$CCHUNK" 'claude-ui://bundle.&&[A-Za-z0-9_$]+\.app\.isPackaged' "claude-ui clauses no longer depend on isPackaged (both quote styles)"
+refute_grep "$CCHUNK" 'hostname===.localhost.&&' "localhost dev-mode clauses removed"
+assert_grep "$CCHUNK" 'var decoy=u\$\.app\.isPackaged===!0' "unrelated isPackaged test left untouched"
+assert_grep "$CCHUNK" 'cowork-claude-ui-origin-patched' "marker appended"
+assert_parses "$CCHUNK" "chunk parses after the claude-ui origin pass"
+if command -v node >/dev/null 2>&1; then
+  CRES="$(node "$CCHUNK" 2>/dev/null)"
+  if [ "$CRES" = '[true,false,false,false,true,false]' ]; then
+    pass "validators: claude-ui top frame allowed; localhost, subframe, foreign origin refused"
+  else
+    fail "validators: claude-ui top frame allowed; localhost, subframe, foreign origin refused (got $CRES)"
+  fi
+else
+  skip "validators answer correctly (node not found)"
+fi
+if echo "$COUT" | grep -q 'isPackaged validator not found'; then
+  fail "no miss WARNING when the pass applied"
+else
+  pass "no miss WARNING when the pass applied"
+fi
+CSUM="$(md5sum "$CCHUNK")"
+COUT2="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$CBUILD" ) 2>&1 )"
+if [ "$CSUM" = "$(md5sum "$CCHUNK")" ] && ! echo "$COUT2" | grep -qE 'claude-ui'; then
+  pass "re-run is a silent no-op"
+else
+  fail "re-run is a silent no-op"
+fi
+CMISS="$TMP/claudeui-miss"; mkdir -p "$CMISS"
+echo '"use strict";var x="claude-ui://bundle";' > "$CMISS/index.chunk-M1ss.js"
+CMOUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$CMISS" ) 2>&1 )"
+if echo "$CMOUT" | grep -q 'claude-ui:// isPackaged validator not found'; then
+  pass "warns when the scheme is present but no validator matched"
+else
+  fail "warns when the scheme is present but no validator matched"
+fi
+
+# The localhost clause's receiver can be a member chain (a.b.hostname). A
+# class without `.` starts the match at the last identifier and leaves `a.!1`,
+# which fails node --check, so the whole file was restored and the
+# claude-ui clause stayed unpatched too.
+CDOT="$TMP/claudeui-dotted"
+mkdir -p "$CDOT"
+echo '"use strict";' > "$CDOT/index.js"
+CDOTF="$CDOT/index.chunk-D0tted0k.js"
+cat > "$CDOTF" <<'EOF'
+"use strict";
+var u$={app:{isPackaged:false}};
+function v(e){let r={u:new URL(e.senderFrame.url)};return e.senderFrame?.parent===null&&(r.u.hostname==="localhost"&&u$.app.isPackaged===!1||`${r.u.protocol}//${r.u.host}`==="claude-ui://bundle"&&u$.app.isPackaged===!0)}
+const f=url=>({senderFrame:{url,parent:null}});
+process.stdout.write(JSON.stringify([v(f("claude-ui://bundle/a.html")),v(f("http://localhost/"))]));
+EOF
+CDOTOUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=1; patch_index_apply_all "$CDOT" ) 2>&1 )"
+refute_grep "$CDOTF" 'hostname===.localhost.' "dotted receiver: localhost clause removed whole"
+refute_grep "$CDOTF" '[A-Za-z0-9_$]\.!1' "dotted receiver: no member access left dangling on !1"
+refute_grep "$CDOTF" 'claude-ui://bundle.&&' "dotted receiver: claude-ui clause patched in the same file"
+if grep -q 'claude-ui origin patch -- restored' <<<"$CDOTOUT"; then
+  fail "dotted receiver: rewrite parses (no restore)"
+else
+  pass "dotted receiver: rewrite parses (no restore)"
+fi
+if [[ "$HAVE_NODE" -eq 1 ]]; then
+  CDOTRES="$(node "$CDOTF" 2>/dev/null)"
+  if [[ "$CDOTRES" == '[true,false]' ]]; then
+    pass "dotted receiver: claude-ui allowed, localhost refused"
+  else
+    fail "dotted receiver: claude-ui allowed, localhost refused (got $CDOTRES)"
+  fi
+else
+  skip "dotted receiver: claude-ui allowed, localhost refused (node not installed)"
+fi
+
+# 19.x chunks use `using`, which Node 22 rejects with or without the rewrite.
+# Restoring those left the validator unpatched on the Node we ask for. A
+# syntax no Node accepts stands in for it.
+CNEW="$TMP/claudeui-newer-syntax"
+mkdir -p "$CNEW"
+echo '"use strict";' > "$CNEW/index.js"
+cat > "$CNEW/index.chunk-N3wer000.js" <<'EOF'
+"use strict";
+function h(t){return t==="claude-ui://bundle"&&u.app.isPackaged===!0}
+function n(){syntax from the future;}
+EOF
+( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; patch_index_apply_all "$CNEW" ) >/dev/null 2>&1
+refute_grep "$CNEW/index.chunk-N3wer000.js" 'isPackaged' "a chunk this node cannot parse anyway is still patched"
+
+# A claude-ui rewrite that fails node --check is restored; under
+# PATCH_INDEX_STRICT_SYNTAX=1 it must also fail patch_index_apply_all. The
+# restored file parses, so patch_index_verify_syntax alone would pass it.
+# `new X.hostname===...` parses before the rewrite and is `new !1` after it.
+CSTR="$TMP/claudeui-strict"
+mkdir -p "$CSTR"
+echo '"use strict";' > "$CSTR/index.js"
+CSTRF="$CSTR/index.chunk-Str1ct00.js"
+cat > "$CSTRF" <<'EOF'
+"use strict";
+var u={app:{isPackaged:false}};
+function h(t){return t==="claude-ui://bundle"&&u.app.isPackaged===!0}
+function z(t){return new t.hostname==="localhost"&&u.app.isPackaged===!1}
+EOF
+cp "$CSTRF" "$TMP/cstr-before"
+CSTROUT1="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; PATCH_INDEX_STRICT_SYNTAX=1; patch_index_apply_all "$CSTR" ) 2>&1 )"; CSTRRC1=$?
+CSTROUT0="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; PATCH_INDEX_STRICT_SYNTAX=0; patch_index_apply_all "$CSTR" ) 2>&1 )"; CSTRRC0=$?
+if [[ "$CSTRRC1" -ne 0 ]] && cmp -s "$CSTRF" "$TMP/cstr-before" && grep -q 'fails node --check after the claude-ui origin patch -- restored' <<<"$CSTROUT1"; then
+  pass "strict mode: a claude-ui rewrite that fails node --check is restored and fails patch_index_apply_all"
+else
+  fail "strict mode: a claude-ui rewrite that fails node --check is restored and fails patch_index_apply_all (rc=$CSTRRC1)"
+fi
+if [[ "$CSTRRC0" -eq 0 ]] && cmp -s "$CSTRF" "$TMP/cstr-before"; then
+  pass "default mode: the same failure is restored and returns 0"
+else
+  fail "default mode: the same failure is restored and returns 0 (rc=$CSTRRC0)"
+fi
+if find "$CSTR" -name '*cowork-cu-bak*' | grep -q .; then
+  fail "no claude-ui backup file left in the build tree"
+else
+  pass "no claude-ui backup file left in the build tree"
+fi
+
+# A localhost bypass the pass did not recognise must be reported, whether it
+# has its operands the other way round or sits in another chunk.
+CLEFT="$TMP/claudeui-leftover"; mkdir -p "$CLEFT"
+echo '"use strict";' > "$CLEFT/index.js"
+echo 'function h(t){return t==="claude-ui://bundle"&&u.app.isPackaged===!0}' > "$CLEFT/index.chunk-Ui000000.js"
+echo 'function l(t){return u.app.isPackaged===!1&&t.hostname==="localhost"}' > "$CLEFT/index.chunk-L0ca1000.js"
+CLEFTOUT="$( ( source "$SHARED"; PATCH_INDEX_WARN_ON_MISS=0; patch_index_apply_all "$CLEFT" ) 2>&1 )"
+if grep -q 'index.chunk-L0ca1000.js still accepts any localhost page' <<<"$CLEFTOUT"; then
+  pass "a localhost bypass left behind is reported"
+else
+  fail "a localhost bypass left behind is reported"
+fi
+if grep -q 'still accepts any localhost page' <<<"$COUT$COUT2$CDOTOUT"; then
+  fail "no such report when the pass removed it"
+else
+  pass "no such report when the pass removed it"
+fi
+
+section "10. The launcher's syntax check"
+# launch.sh names its Electron, whose Node can be newer than the installed one,
+# and a stamp that says what has been checked. The fake Electron accepts
+# everything; a syntax no Node knows stands in for `using`.
+if [[ "$HAVE_NODE" -eq 0 ]]; then
+  skip "launcher syntax check (node not installed)"
+else
+  VDIR="$TMP/verify"; mkdir -p "$VDIR/build"
+  VSTAMP="$VDIR/stamp"
+  VNEW="$VDIR/build/index.chunk-FUTURE00.js"
+  echo '"use strict";' > "$VDIR/build/index.js"
+  echo 'function n(){syntax from the future;}' > "$VNEW"
+  printf '#!/bin/sh\necho run >> "%s"\ncat\n' "$VDIR/electron.log" > "$VDIR/electron"
+  chmod +x "$VDIR/electron"
+  verify() {
+    ( source "$SHARED"; patch_index_collect_targets "$VDIR/build"
+      PATCH_INDEX_ELECTRON="$1" PATCH_INDEX_SYNTAX_STAMP="$VSTAMP" PATCH_INDEX_STRICT_SYNTAX=1 \
+        patch_index_verify_syntax ) 2>&1
+  }
+  if ! verify "" >/dev/null && [[ ! -e "$VSTAMP" ]] && ! verify "" >/dev/null; then
+    pass "a file nothing can parse is reported on every launch"
+  else
+    fail "a file nothing can parse is reported on every launch"
+  fi
+  if VOUT="$(verify "$VDIR/electron")" && [[ -z "$VOUT" && -e "$VSTAMP" ]]; then
+    pass "a file Electron can parse is accepted"
+  else
+    fail "a file Electron can parse is accepted ($VOUT)"
+  fi
+  touch -d '1 minute ago' "$VDIR/build/"*
+  verify "$VDIR/electron" >/dev/null
+  if [[ "$(wc -l < "$VDIR/electron.log")" -eq 1 ]]; then
+    pass "an unchanged tree is not checked again"
+  else
+    fail "an unchanged tree is not checked again"
+  fi
+  touch -d '1 minute' "$VNEW"
+  if verify "" >/dev/null; then
+    fail "a file changed since is checked again"
+  else
+    pass "a file changed since is checked again"
+  fi
 fi
 
 # ---------------------------------------------------------------------------

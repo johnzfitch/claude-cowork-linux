@@ -115,12 +115,34 @@ pkg_for_cmd() {
     case "$mgr:$cmd" in
         apt:7z) echo "p7zip-full" ;;
         pacman:7z|dnf:7z|nix:7z) echo "p7zip" ;;
-        zypper:7z) echo "7zip" ;;
+        zypper:7z)
+            # Tumbleweed/Slowroll ship "7zip"; Leap only has "p7zip"
+            if zypper --non-interactive search -x 7zip >/dev/null 2>&1; then
+                echo "7zip"
+            else
+                echo "p7zip"
+            fi
+            ;;
         *:bwrap) echo "bubblewrap" ;;
+        apt:notify-send) echo "libnotify-bin" ;;
+        zypper:notify-send) echo "libnotify-tools" ;;
+        *:notify-send) echo "libnotify" ;;
         zypper:node) echo "nodejs-default" ;;
         *:node) echo "nodejs" ;;
         nix:npm) echo "nodejs" ;;   # nixpkgs bundles npm with nodejs
         *) echo "$cmd" ;;   # git, npm, curl, zstd map 1:1
+    esac
+}
+
+# The command that installs a tool here, for messages. Never run by the script.
+install_hint() {
+    local mgr pkg
+    mgr=$(detect_pkg_manager)
+    pkg=$(pkg_for_cmd "$mgr" "$1")
+    case "$mgr" in
+        apt|dnf|zypper) echo "sudo $mgr install $pkg" ;;
+        pacman) echo "sudo pacman -S $pkg" ;;
+        *) echo "the $pkg package" ;;
     esac
 }
 
@@ -321,6 +343,9 @@ install_dependencies() {
     local node_version
     node_version=$(node --version | sed 's/v//' | cut -d. -f1)
     if [[ "$node_version" -lt 18 ]]; then
+        if [[ "$(detect_pkg_manager)" == "zypper" ]]; then
+            log_info "openSUSE Leap packages a newer Node.js: sudo zypper install nodejs22 npm22"
+        fi
         die "Node.js 18+ required, found v$node_version"
     fi
     log_success "Node.js version OK (v$node_version)"
@@ -991,7 +1016,14 @@ apply_patches() {
     # than print a misleading "Patches applied".
     log_info "Applying cowork patch to ${#targets[@]} file(s)..."
     local t any_patched=""
-    for t in "${targets[@]}"; do
+    if grep -q -- "'--batch'" "$patch_script"; then
+        if python3 "$patch_script" --batch "${targets[@]}"; then
+            any_patched=1
+        fi
+        targets=()
+    fi
+    # An enable-cowork.py from an older $INSTALL_DIR takes one file at a time.
+    for t in "${targets[@]+"${targets[@]}"}"; do
         # --sweep: this loop is the sweep, so a file without the platform gate is
         # an expected miss. Unflagged, enable-cowork.py reads such a miss as the
         # stale-recipe error of #189, which would fire on index.js on every
@@ -1361,6 +1393,21 @@ automount_patch_state() {
     fi
 }
 
+# Same for the O_NOFOLLOW patch: does the bundle still ask for macOS's
+# O_NOFOLLOW_ANY, a flag Linux ignores, when it means "do not follow links"?
+nofollow_patch_state() {
+    local build_dir="$1"
+    if grep -rqs --include='index.js' --include='index*.chunk-*.js' \
+        'cowork-nofollow-patched' "$build_dir" 2>/dev/null; then
+        echo patched
+    elif grep -rqsE --include='index.js' --include='index*.chunk-*.js' \
+        '=process\.platform===["`]darwin["`]\?536870912:' "$build_dir" 2>/dev/null; then
+        echo unpatched
+    else
+        echo absent
+    fi
+}
+
 # Runs bubblewrap with the options a device_bash call uses
 # (stubs/cowork/bridge_sandbox.js): a user namespace with nested ones
 # disabled, size-capped tmpfs mounts (/dev/shm, /tmp), a folder bound by fd
@@ -1557,7 +1604,10 @@ doctor() {
         "$HOME/.local/bin/claude" \
         "$HOME/.npm-global/bin/claude" \
         "/usr/local/bin/claude" \
-        "/usr/bin/claude"; do
+        "/usr/bin/claude" \
+        "/snap/bin/claude" \
+        "/home/linuxbrew/.linuxbrew/bin/claude" \
+        "$HOME/.linuxbrew/bin/claude"; do
         if [[ -x "$p" ]]; then
             claude_found="$p"
             break
@@ -1567,6 +1617,10 @@ doctor() {
     local vm_root="${XDG_CONFIG_HOME:-$HOME/.config}/Claude/claude-code-vm"
     if [[ -z "$claude_found" && -d "$vm_root" ]]; then
         claude_found=$(find "$vm_root" -name claude -type f -executable 2>/dev/null | head -1)
+    fi
+    # Same PATH fallback as the runtime resolver (nvm, volta, custom prefixes)
+    if [[ -z "$claude_found" ]] && command_exists claude; then
+        claude_found="$(command -v claude)"
     fi
     if [[ -n "$claude_found" ]]; then
         log_success "Claude binary: $claude_found"
@@ -1682,6 +1736,18 @@ doctor() {
                 warn=$((warn + 1))
                 ;;
         esac
+        # launch.sh does not apply this one, so an updated checkout alone
+        # leaves an existing install without it.
+        case "$(nofollow_patch_state "$app_dir/.vite/build")" in
+            patched)
+                log_success "O_NOFOLLOW patch: applied"
+                ok=$((ok + 1))
+                ;;
+            unpatched)
+                log_warn "O_NOFOLLOW patch: not applied -- the app follows symbolic links where it means to refuse them (re-run install.sh)"
+                warn=$((warn + 1))
+                ;;
+        esac
         # Check stubs
         if [[ -f "$app_dir/node_modules/@ant/claude-swift/js/index.js" ]]; then
             log_success "Swift stub: installed"
@@ -1714,6 +1780,16 @@ doctor() {
         ok=$((ok + 1))
     else
         log_warn "Python 3: not found (needed for enable-cowork.py patch)"
+        warn=$((warn + 1))
+    fi
+
+    # --- Optional: notify-send ---
+    if command_exists notify-send; then
+        log_success "notify-send: $(command -v notify-send)"
+        ok=$((ok + 1))
+    else
+        log_warn "notify-send: not found (desktop notifications won't work)"
+        log_info "  Install: $(install_hint notify-send)"
         warn=$((warn + 1))
     fi
 

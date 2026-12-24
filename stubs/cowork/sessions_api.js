@@ -80,9 +80,12 @@ function parseJsonResponseBody(responseBody) {
 }
 
 function buildCurlRequestArgs(request) {
-  // Build curl command-line arguments for HTTP request.
-  // Sets timeouts, HTTP method, headers, and request body.
-  const args = [
+  // Build curl command-line arguments for HTTP request: timeouts, method,
+  // status-code output and URL. Headers and body are NOT in argv -- they
+  // can hold the auth token and session content, and argv is readable by
+  // every local user through /proc/<pid>/cmdline. They go to curl's stdin
+  // as a config file instead (see buildCurlConfig).
+  return [
     '-sS',
     '--connect-timeout',
     String(CURL_CONNECT_TIMEOUT_SECONDS),
@@ -90,38 +93,67 @@ function buildCurlRequestArgs(request) {
     String(CURL_MAX_TIME_SECONDS),
     '-X',
     request.method,
-    '-H',
-    'Accept: application/json',
+    '--config',
+    '-',
+    '-w',
+    '\n%{http_code}',
+    request.url,
   ];
+}
 
-  // Add custom headers
+function quoteCurlConfigValue(value) {
+  // Double-quote a value for a curl config file. Inside quotes curl
+  // understands exactly these escapes: \\ \" \t \n \r \v.
+  const escaped = String(value)
+    .replace(/\\/g, '\\\\')
+    .replace(/"/g, '\\"')
+    .replace(/\t/g, '\\t')
+    .replace(/\n/g, '\\n')
+    .replace(/\r/g, '\\r')
+    .replace(/\v/g, '\\v');
+  return '"' + escaped + '"';
+}
+
+function buildCurlConfig(request) {
+  // Build the curl config (fed via `--config -`) carrying headers and body.
+  const lines = ['header = ' + quoteCurlConfigValue('Accept: application/json')];
+
   for (const [headerName, headerValue] of Object.entries(request.headers || {})) {
     if (typeof headerValue !== 'string' || !headerValue.length) {
       continue;
     }
-    args.push('-H', headerName + ': ' + headerValue);
+    lines.push('header = ' + quoteCurlConfigValue(headerName + ': ' + headerValue));
   }
 
-  // Add request body if present
   if (request.body !== null && request.body !== undefined) {
-    args.push('-H', 'Content-Type: application/json');
-    args.push('--data-binary', request.body);
+    lines.push('header = ' + quoteCurlConfigValue('Content-Type: application/json'));
+    // data-raw, not data-binary: a value starting with @ must stay literal.
+    lines.push('data-raw = ' + quoteCurlConfigValue(request.body));
   }
 
-  // Add status code to output for parsing
-  args.push('-w', '\n%{http_code}');
-  args.push(request.url);
-  return args;
+  return lines.join('\n') + '\n';
 }
 
 function defaultRequestSync(request) {
   // Execute HTTP request using curl and parse response.
   // Curl output format: <body>\n<status_code>
-  const stdout = execFileSync('curl', buildCurlRequestArgs(request), {
-    encoding: 'utf8',
-    timeout: (CURL_MAX_TIME_SECONDS + 2) * 1000,
-  });
-  
+  let stdout;
+  try {
+    stdout = execFileSync('curl', buildCurlRequestArgs(request), {
+      encoding: 'utf8',
+      input: buildCurlConfig(request),
+      // By default a child's stderr is copied to ours, and ours is the app log.
+      stdio: ['pipe', 'pipe', 'pipe'],
+      timeout: (CURL_MAX_TIME_SECONDS + 2) * 1000,
+    });
+  } catch (error) {
+    // execFileSync's message repeats the command line and curl's stderr;
+    // keep only the exit status, or the system error code when curl never
+    // exited (ENOENT, ETIMEDOUT), so nothing of the request reaches a log.
+    const reason = Number.isInteger(error.status) ? 'exit ' + error.status : error.code;
+    throw new Error('curl request failed (' + (reason || 'unknown') + ')');
+  }
+
   // Split response body and status code
   const separatorIndex = stdout.lastIndexOf('\n');
   if (separatorIndex === -1) {
@@ -580,6 +612,7 @@ module.exports = {
   CURL_CONNECT_TIMEOUT_SECONDS,
   CURL_MAX_TIME_SECONDS,
   buildAuthHeaders,
+  buildCurlConfig,
   buildCurlRequestArgs,
   createSessionsApi,
   readAuthTokenFromFileDescriptor,

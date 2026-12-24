@@ -108,6 +108,11 @@ if (_earlyApp) {
     // below reports "not hidden" to match.
     'hide',
     'show',
+    // NSApplication activation policy (@platform darwin). Reached unguarded by a
+    // hidden background launch (CLAUDE_DESKTOP_BACKGROUND_LAUNCH=hidden, which
+    // the bundle honours only behind its CDP-auth gate) and, on 19.x, by an
+    // --artifact-app-launch start (an artifact installed as an app).
+    'setActivationPolicy',
   ];
   for (const _m of _macOnlyAppMethods) {
     if (typeof _earlyApp[_m] !== 'function') {
@@ -126,6 +131,24 @@ if (_earlyApp) {
   // "TypeError: o.app.isHidden is not a function" from a BrowserWindow handler.
   if (typeof _earlyApp.isHidden !== 'function') {
     _earlyApp.isHidden = function() { return false; };
+  }
+
+  // isActive() (asar 19.x): "is this the frontmost app?" -- NSApplication's
+  // isActive, @platform darwin, absent on Linux. Read as a boolean (bring a
+  // stand-in window forward, boot focus tracking), seen as "TypeError:
+  // u.app.isActive is not a function" on the first window focus at launch. The Linux equivalent is
+  // "one of this app's windows has focus".
+  if (typeof _earlyApp.isActive !== 'function') {
+    _earlyApp.isActive = function() {
+      try {
+        const { BaseWindow, BrowserWindow } = require('electron');
+        const W = [BaseWindow, BrowserWindow].find(
+          (C) => C && typeof C.getFocusedWindow === 'function');
+        return !!(W && W.getFocusedWindow());
+      } catch (_) {
+        return false;
+      }
+    };
   }
 }
 
@@ -669,9 +692,13 @@ function coworkSpaceRoute(targetUrl) {
 // Issue #174: the welcome screen's heading picks its platform word from the
 // darwin spoof we present to the Cowork gate, so signed-out Linux users see
 // "Claude for Mac". Un-spoofing isn't an option -- that's the whole
-// mechanism -- so this rewrites the rendered text node in place: strike
-// through "Mac" (U+0336 combining overlay, so it stays a plain string that
-// survives minifier rotation) and append "Linux".
+// mechanism -- so this rewrites the rendered heading: "Mac" moves into an
+// <s> element inserted before React's text node, which keeps " Linux".
+// An <s> rather than U+0336 combining overlays: the heading's web font has no
+// glyph for U+0336 and Chromium does not fall back per combining mark, so the
+// overlays rendered as tofu boxes. React's own node is never removed, only
+// its value changed, so later reconciliation still finds it. The <s> is
+// aria-hidden, so screen readers announce "Claude for Linux".
 //
 // The observer is deliberately short-lived, and that is the whole design
 // constraint here. Watching document.body with { subtree, characterData } and
@@ -702,8 +729,6 @@ function buildMacLinuxRewriteScript() {
     '(function(){',
     '  try {',
     '    if (!document.body) return;',
-    '    var STRIKE = "\\u0336";',
-    '    function struck(s) { return s.split("").join(STRIKE) + STRIKE; }',
     '    function rewrite() {',
     '      var walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT, null);',
     '      var node, hit = false;',
@@ -712,7 +737,11 @@ function buildMacLinuxRewriteScript() {
     '        var el = node.parentElement, depth = 0;',
     '        while (el && depth < 5) {',
     '          if (el.textContent && el.textContent.trim() === "Claude for Mac") {',
-    '            node.nodeValue = struck("Mac") + " Linux";',
+    '            var struck = document.createElement("s");',
+    '            struck.setAttribute("aria-hidden", "true");',
+    '            struck.textContent = "Mac";',
+    '            node.parentElement.insertBefore(struck, node);',
+    '            node.nodeValue = " Linux";',
     '            hit = true;',
     '            break;',
     '          }',
@@ -1021,44 +1050,13 @@ try {
       fs.chmodSync(disclaimerBin, 0o555);
     } catch (_) {}
 
-    const _cp = require('child_process');
-    const _origExecFile = _cp.execFile;
-    const _origSpawn = _cp.spawn;
     const { createExecCapabilityRegistry } = require('./cowork/exec_capability_registry');
+    const { installSpawnGate } = require('./cowork/spawn_gate');
     const _execRegistry = createExecCapabilityRegistry({
       homedir: PASSWD_HOMEDIR,
     });
     global.__coworkExecRegistry = _execRegistry;
-
-    function _resolveDisclaimerArgs(file, args) {
-      if (file !== disclaimerBin) return null;
-      return _execRegistry.resolveDisclaimerCommand(args);
-    }
-
-    _cp.execFile = function(file, args, ...rest) {
-      const resolved = _resolveDisclaimerArgs(file, args);
-      if (resolved) return _origExecFile.call(_cp, resolved.cmd, resolved.rest, ...rest);
-      return _origExecFile.call(_cp, file, args, ...rest);
-    };
-    Object.assign(_cp.execFile, _origExecFile);
-
-    _cp.spawn = function(file, args, ...rest) {
-      const resolved = _resolveDisclaimerArgs(file, args);
-      if (resolved) return _origSpawn.call(_cp, resolved.cmd, resolved.rest, ...rest);
-      return _origSpawn.call(_cp, file, args, ...rest);
-    };
-    Object.assign(_cp.spawn, _origSpawn);
-
-    // The asar bundle's spawnClaudeCodeProcess (jZi) uses MI=require("node:child_process"),
-    // a different module cache entry from require("child_process"). Patch it too so the
-    // disclaimer interception applies when the Cowork tab spawns Claude Code.
-    try {
-      const _cpNode = require('node:child_process');
-      if (_cpNode !== _cp) {
-        _cpNode.spawn = _cp.spawn;
-        _cpNode.execFile = _cp.execFile;
-      }
-    } catch (_) {}
+    installSpawnGate({ disclaimerBin, registry: _execRegistry });
 
     console.log('[disclaimer] Intercepting exec calls at ' + disclaimerBin);
   }
@@ -2095,6 +2093,22 @@ Module.prototype.require = function(id) {
       });
     }
 
+  }
+
+  // The bundle's workers never load this file, so their git and login-shell
+  // spawns hit the missing disclaimer helper. Start them through
+  // cowork/worker_entry.js, which installs the same spawn gate there. The
+  // bundle replaces utilityProcess.fork itself, on top of this one.
+  if (id === 'electron' && REAL_PLATFORM === 'linux' && module.utilityProcess &&
+      !global.__coworkWorkerForkGated) {
+    global.__coworkWorkerForkGated = true;
+    try {
+      const { gateWorkerFork } = require('./cowork/spawn_gate.js');
+      module.utilityProcess.fork = gateWorkerFork(
+        module.utilityProcess.fork, path.join(__dirname, 'cowork', 'worker_entry.js'));
+    } catch (e) {
+      console.warn('[spawn-gate] workers start without it: ' + e.message);
+    }
   }
 
   // On Linux, wrap the electron module in a Proxy to intercept the

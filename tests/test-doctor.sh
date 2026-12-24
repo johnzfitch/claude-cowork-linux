@@ -99,6 +99,16 @@ assert_eq "$(automount_patch_state "$TMP/bg")" absent "the Glob/Grep /home guard
 make_build "$TMP/bn" 'let t=/^\/(net|network)(\/|$)/;'
 assert_eq "$(automount_patch_state "$TMP/bn")" absent "an alternation without home is not flagged"
 
+# O_NOFOLLOW_ANY, which Linux ignores: same three answers.
+SITE_NOFOLLOW='let a=process.platform===`darwin`?536870912:n;'
+make_build "$TMP/nf" "$SITE_NOFOLLOW"
+assert_eq "$(nofollow_patch_state "$TMP/nf")" unpatched "macOS O_NOFOLLOW_ANY still selected: unpatched"
+assert_eq "$(nofollow_patch_state "$TMP/b5")" absent "a build without the flag: absent"
+if command -v python3 >/dev/null 2>&1; then
+    python3 "$REPO_ROOT/enable-cowork.py" "$TMP/nf/index.chunk-TEST.js" --sweep >/dev/null 2>&1
+    assert_eq "$(nofollow_patch_state "$TMP/nf")" patched "after enable-cowork.py: O_NOFOLLOW patched"
+fi
+
 # The real patcher flips it to patched (the 1.x shape: every patcher
 # version matches it; the 5.x shape is covered in test-cowork-patch.sh).
 if command -v python3 >/dev/null 2>&1; then
@@ -176,9 +186,62 @@ if grep -qE '\[ERROR\].*(Automount|device_bash)' <<< "$report"; then
 else
     pass "neither bridge check is reported as a failure"
 fi
+printf '%s\n' "$SITE_NOFOLLOW" > "$INSTALL_DIR/linux-app-extracted/.vite/build/index.chunk-TEST.js"
+report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
+assert_has "$report" "[WARN] O_NOFOLLOW patch: not applied" "O_NOFOLLOW_ANY still in the bundle: a warning"
 printf '%s\n' "$SITE_5X" '/*cowork-automount-patched*/' > "$INSTALL_DIR/linux-app-extracted/.vite/build/index.chunk-TEST.js"
 report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
 assert_has "$report" "[OK] Automount patch: applied" "marker present: reported applied"
+
+# ============================================================
+section "4. Claude binary found only on PATH"
+# ============================================================
+# nvm, volta and custom prefixes put claude where no fixed path looks. The
+# doctor uses the same PATH fallback as the runtime resolver. A host with
+# claude at a fixed absolute path finds that first, so it cannot test this.
+fixed_claude=""
+for p in /usr/local/bin/claude /usr/bin/claude /snap/bin/claude /home/linuxbrew/.linuxbrew/bin/claude; do
+    [[ -x "$p" ]] && { fixed_claude="$p"; break; }
+done
+if [[ -n "$fixed_claude" ]]; then
+    pass "host has $fixed_claude: PATH fallback not exercised"
+else
+    printf '#!/bin/sh\nexit 0\n' > "$FAKE_BIN/claude"
+    chmod +x "$FAKE_BIN/claude"
+    report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
+    assert_has "$report" "[OK] Claude binary: $FAKE_BIN/claude" "claude only on PATH: found"
+    rm -f "$FAKE_BIN/claude"
+fi
+
+# ============================================================
+section "5. openSUSE: 7-Zip package name and notify-send"
+# ============================================================
+# Tumbleweed and Slowroll package 7-Zip as "7zip", Leap only as "p7zip".
+# A fake zypper answers the exact-name search the way each release would.
+printf '#!/bin/sh\nexit 0\n' > "$FAKE_BIN/zypper"
+chmod +x "$FAKE_BIN/zypper"
+assert_eq "$(pkg_for_cmd zypper 7z)" "7zip" "zypper finds 7zip: Tumbleweed package name"
+printf '#!/bin/sh\nexit 104\n' > "$FAKE_BIN/zypper"
+assert_eq "$(pkg_for_cmd zypper 7z)" "p7zip" "zypper has no 7zip (Leap): p7zip"
+rm -f "$FAKE_BIN/zypper"
+assert_eq "$(pkg_for_cmd apt 7z)" "p7zip-full" "other package managers are unchanged"
+
+# Install hints must be commands that work on the distro they are shown on.
+hint_on() { ( eval "detect_pkg_manager() { echo '$1'; }"; install_hint notify-send ); }
+assert_eq "$(hint_on apt)" "sudo apt install libnotify-bin" "install hint: apt"
+assert_eq "$(hint_on pacman)" "sudo pacman -S libnotify" "install hint: pacman"
+assert_eq "$(hint_on dnf)" "sudo dnf install libnotify" "install hint: dnf"
+assert_eq "$(hint_on zypper)" "sudo zypper install libnotify-tools" "install hint: zypper"
+assert_eq "$(hint_on unknown)" "the libnotify package" "install hint: no known package manager"
+
+# notify-send is optional: a missing one is a warning naming the package.
+if command -v notify-send >/dev/null 2>&1; then
+    report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
+    assert_has "$report" "[OK] notify-send:" "notify-send present: reported OK"
+else
+    report=$(FAKE_BWRAP=fail doctor 2>&1 | plain)
+    assert_has "$report" "[WARN] notify-send: not found" "notify-send missing: a warning"
+fi
 
 # ============================================================
 echo -e "\n${BOLD}Summary:${NC} ${GREEN}${PASS} passed${NC}, ${RED}${FAIL} failed${NC}"

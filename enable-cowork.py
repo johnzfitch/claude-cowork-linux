@@ -9,6 +9,7 @@ unconditionally return {status:"supported"}.
 
 Usage:
     python3 enable-cowork.py <path-to-index.js> [--sweep]
+    python3 enable-cowork.py --batch <file>...
 
 Example:
     python3 enable-cowork.py linux-app-extracted/.vite/build/index.js
@@ -20,12 +21,17 @@ apply_patches and PKGBUILD's build(). (launch.sh applies patch-index.sh's sed
 passes and never invokes this script, so it has nothing to declare.) Without
 the flag, a miss on a split-entry build is reported as the stale-recipe error
 it almost always is -- see _report_stale_recipe below.
+
+--batch is that sweep in one process: it patches every file named, prints only
+for files that hold the gate or were changed, and exits 0 if any holds the gate.
 """
 
 import sys
 import os
 import re
+import io
 import glob
+import contextlib
 import shutil
 import subprocess
 
@@ -78,7 +84,15 @@ def find_function_bounds(content, start):
 PATCH_MARKER = '/*cowork-patched*/'
 
 
-def patch_file(filepath):
+def _report_gate_miss(where):
+    known = ", ".join(name for _, name in KNOWN_PATTERNS)
+    print(f"ERROR: Platform-gate function not found in {where}")
+    print(f"  Searched for known patterns ({known}) and regex fallback.")
+    print("  The minified function name may have changed — inspect it for")
+    print('  a function checking process.platform and returning {status:"unsupported"}.')
+
+
+def patch_file(filepath, report_miss=True):
     with open(filepath, 'r') as f:
         content = f.read()
 
@@ -106,11 +120,8 @@ def patch_file(filepath):
             func_full = find_function_bounds(content, match.start())
 
     if not func_name or not func_full:
-        print(f"ERROR: Platform-gate function not found in {filepath}")
-        known = ", ".join(name for _, name in KNOWN_PATTERNS)
-        print(f"  Searched for known patterns ({known}) and regex fallback.")
-        print(f"  The minified function name may have changed — inspect {filepath} for")
-        print('  a function checking process.platform and returning {status:"unsupported"}.')
+        if report_miss:
+            _report_gate_miss(filepath)
         return False
 
     new_code = f'function {func_name}(){{return{{status:"supported"}}}}{PATCH_MARKER}'
@@ -313,6 +324,15 @@ AUTOMOUNT_DARWIN_LEAK_RE = re.compile(
 )
 AUTOMOUNT_DARWIN_LEAK_MARKER = '/*cowork-automount-patched*/'
 
+# `CLe=process.platform==="darwin"?536870912:SLe` -- the bundle ORs this into
+# fs.open flags. Under the darwin spoof it picks macOS O_NOFOLLOW_ANY
+# (0x20000000), a bit Linux ignores, so the open follows symlinks. The captured
+# fallback is the Linux O_NOFOLLOW operand. Names are minified and rotate. The
+# pattern starts at the `=`: a leading [\w$]+ is quadratic on the long word runs
+# (embedded base64) these chunks carry.
+NOFOLLOW_ANY_RE = re.compile(r'=process\.platform===(["`])darwin\1\?536870912:([\w$]+)')
+NOFOLLOW_ANY_MARKER = '/*cowork-nofollow-patched*/'
+
 
 def patch_automount_darwin_leak(filepath):
     """Stop the darwin platform spoof from making the automount-root check
@@ -364,8 +384,51 @@ def patch_automount_darwin_leak(filepath):
     return True
 
 
-def _warn_if_unparseable(filepath):
-    """Warn loudly if the patched file is no longer valid JavaScript.
+def patch_nofollow_any(filepath):
+    """Make the bundle's no-follow open flag the Linux O_NOFOLLOW instead of
+    macOS O_NOFOLLOW_ANY, which the darwin spoof would otherwise select."""
+    with open(filepath, 'r') as f:
+        content = f.read()
+
+    if NOFOLLOW_ANY_MARKER in content:
+        print("  No-follow open flag: already patched")
+        return True
+
+    new_content, count = NOFOLLOW_ANY_RE.subn(r'=\2', content)
+    if count == 0:
+        print("  No-follow open flag: no matching site found")
+        return True
+
+    new_content += NOFOLLOW_ANY_MARKER
+
+    with open(filepath, 'w') as f:
+        f.write(new_content)
+
+    print(f"  No-follow open flag patched: {count} site(s) -- O_NOFOLLOW_ANY replaced by the Linux O_NOFOLLOW operand")
+    return True
+
+
+def _node_rejects(node, source):
+    """First lines of node's complaint about `source` (bytes), or None."""
+    try:
+        result = subprocess.run(
+            [node, '--check', '-'], input=source, capture_output=True, timeout=60,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if result.returncode == 0:
+        return None
+    # A minified chunk is one line of megabytes; node echoes it whole.
+    lines = result.stderr.decode('utf-8', 'replace').strip().splitlines()
+    return [line[:200] for line in lines[:5]]
+
+
+def _warn_if_unparseable(filepath, before):
+    """Warn loudly if patching turned valid JavaScript into invalid.
+
+    `before` is the file's content before the passes. A file they left alone is
+    not checked: nothing here can have broken it, and a node process for each of
+    the ~1000 chunks of a 19.x build took most of a minute.
 
     Best-effort: silently skipped when node isn't on PATH, since node is a
     hard dependency of the packaging path but not of this script.
@@ -373,23 +436,26 @@ def _warn_if_unparseable(filepath):
     node = shutil.which('node')
     if not node:
         return
-    try:
-        result = subprocess.run(
-            [node, '--check', filepath],
-            capture_output=True, text=True, timeout=60,
-        )
-    except (OSError, subprocess.SubprocessError):
+    with open(filepath, 'rb') as f:
+        after = f.read()
+    if after == before:
         return
-    if result.returncode != 0:
-        detail = (result.stderr or '').strip().splitlines()
-        print(
-            f"ERROR: {filepath} is not valid JavaScript after patching.\n"
-            "       A patch pattern matched more or less than intended. This file\n"
-            "       would load as a blank window; do not ship it.",
-            file=sys.stderr,
-        )
-        for line in detail[:5]:
-            print(f"       {line}", file=sys.stderr)
+    detail = _node_rejects(node, after)
+    # 19.x uses syntax (`using`) that Node 22 rejects before any patch, so a
+    # failure only counts against the patch if the original parsed.
+    if not detail:
+        return
+    if _node_rejects(node, before):
+        print("  Syntax check skipped: this Node.js cannot read the file even unpatched")
+        return
+    print(
+        f"ERROR: {filepath} is not valid JavaScript after patching.\n"
+        "       A patch pattern matched more or less than intended. This file\n"
+        "       would load as a blank window; do not ship it.",
+        file=sys.stderr,
+    )
+    for line in detail:
+        print(f"       {line}", file=sys.stderr)
 
 
 def _sibling_chunks(filepath):
@@ -532,6 +598,69 @@ def _report_stale_recipe(filepath):
     print("  path; this note is then suppressed for its expected misses.")
 
 
+def patch_target(target, report_miss=True):
+    """Run every pass on one file. True if it holds the platform gate."""
+    with open(target, 'rb') as f:
+        before = f.read()
+
+    # The platform gate lives in exactly one file, but the IPC origin guards,
+    # getHostPlatform() throw, and return-style gates are spread across many
+    # chunks of a split-entry build. Gating those on the platform gate being
+    # present in the *same* file meant they were silently skipped in every
+    # chunk that didn't happen to also hold the gate. Run them unconditionally;
+    # each is independently marker-guarded and no-ops when it finds no match.
+    gate_patched = patch_file(target, report_miss)
+    patch_host_platform(target)
+    patch_ipc_origin_guards(target)
+    patch_platform_return_gates(target)
+    patch_automount_darwin_leak(target)
+    patch_nofollow_any(target)
+
+    # Every pass above is a regex substitution into minified JS, so a pattern
+    # that matches slightly more or less than intended produces a file that is
+    # no longer valid JavaScript. That used to be invisible: the passes report
+    # success from having substituted something, not from the result parsing,
+    # so a corrupted bundle still printed SUCCESS and exited 0, and surfaced
+    # much later as a blank window with no clue which pass did it.
+    #
+    # Deliberately does NOT change the exit code. Both callers treat non-zero as
+    # "no platform gate in this file", which is an expected, silent condition for
+    # most chunks -- failing that way would hide the corruption rather than
+    # surface it. Warn on stderr instead: install.sh lets it through, and
+    # PKGBUILD captures 2>&1 and prints it for any file it patched.
+    _warn_if_unparseable(target, before)
+    return gate_patched
+
+
+def patch_batch(targets):
+    """Patch all targets in one process, printing only for files that matter.
+
+    Starting Python and node once per file took over a minute on the ~1000
+    chunks of a 19.x build. Returns True if any target holds the platform gate.
+    """
+    gate_files = 0
+    for target in targets:
+        out = io.StringIO()
+        try:
+            with open(target, 'rb') as f:
+                before = f.read()
+            with contextlib.redirect_stdout(out):
+                gate = patch_target(target, report_miss=False)
+            with open(target, 'rb') as f:
+                changed = f.read() != before
+        except (OSError, UnicodeError) as e:
+            print(f"ERROR: {target}: {e}", file=sys.stderr)
+            continue
+        gate_files += gate
+        if gate or changed:
+            print(f"{os.path.basename(target)}:")
+            print(out.getvalue(), end='')
+    if not gate_files:
+        _report_gate_miss(f"any of the {len(targets)} file(s)")
+    print(f"{len(targets)} file(s) checked, platform gate found in {gate_files}")
+    return gate_files > 0
+
+
 if __name__ == "__main__":
     # --sweep is accepted in any position but documented as trailing the path,
     # and that ordering matters for more than style: install.sh resolves the
@@ -542,7 +671,7 @@ if __name__ == "__main__":
     # open "--sweep".
     args = [a for a in sys.argv[1:] if not a.startswith('--')]
     flags = {a for a in sys.argv[1:] if a.startswith('--')}
-    unknown = flags - {'--sweep'}
+    unknown = flags - {'--sweep', '--batch'}
     if unknown:
         print(f"ERROR: unknown option(s): {' '.join(sorted(unknown))}")
         print(__doc__)
@@ -557,31 +686,10 @@ if __name__ == "__main__":
     # argument. Either way it means "a miss in this file is expected".
     sweeping = '--sweep' in flags or os.environ.get('COWORK_PATCH_SWEEP') == '1'
 
-    # The platform gate lives in exactly one file, but the IPC origin guards,
-    # getHostPlatform() throw, and return-style gates are spread across many
-    # chunks of a split-entry build. Gating those on the platform gate being
-    # present in the *same* file meant they were silently skipped in every
-    # chunk that didn't happen to also hold the gate. Run them unconditionally;
-    # each is independently marker-guarded and no-ops when it finds no match.
-    gate_patched = patch_file(target)
-    patch_host_platform(target)
-    patch_ipc_origin_guards(target)
-    patch_platform_return_gates(target)
-    patch_automount_darwin_leak(target)
+    if '--batch' in flags:
+        sys.exit(0 if patch_batch(args) else 1)
 
-    # Every pass above is a regex substitution into minified JS, so a pattern
-    # that matches slightly more or less than intended produces a file that is
-    # no longer valid JavaScript. That used to be invisible: the passes report
-    # success from having substituted something, not from the result parsing,
-    # so a corrupted bundle still printed SUCCESS and exited 0, and surfaced
-    # much later as a blank window with no clue which pass did it.
-    #
-    # Deliberately does NOT change the exit code. Both callers treat non-zero as
-    # "no platform gate in this file", which is an expected, silent condition for
-    # most chunks -- failing that way would hide the corruption rather than
-    # surface it. Warn on stderr instead: install.sh lets it through, and
-    # PKGBUILD captures 2>&1 and prints it for any file it patched.
-    _warn_if_unparseable(target)
+    gate_patched = patch_target(target)
 
     # A miss is only worth explaining when nobody else is going to patch the
     # gate. Printed last so it is the final thing in the build log, after the

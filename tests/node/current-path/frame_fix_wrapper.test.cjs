@@ -599,6 +599,63 @@ test('the wrapper stubs the darwin-only systemPreferences surface with refusing 
   assert.equal(run({ getMediaAccessStatus: real }).getMediaAccessStatus, real);
 });
 
+// setActivationPolicy is also @platform darwin and absent on Linux Electron; a
+// hidden background launch and, on 19.x, an --artifact-app-launch start reach
+// it unguarded. Same early block as hide/show/isHidden above.
+test('the wrapper stubs app.setActivationPolicy without replacing a native one', () => {
+  const wrapperPath = path.join(__dirname, '../../../stubs/frame-fix/frame-fix-wrapper.js');
+  const src = fs.readFileSync(wrapperPath, 'utf8');
+  const start = src.indexOf("const { systemPreferences, app: _earlyApp } = require('electron');");
+  const end = src.indexOf('// Inject frame fix and Cowork support before main app loads');
+  assert.ok(start !== -1 && end > start, 'early stub block not found');
+  const run = (app) => {
+    const ctx = {
+      require: (id) => (id === 'electron' ? { systemPreferences: {}, app } : require(id)),
+      process, console, Promise,
+    };
+    vm.runInNewContext(src.slice(start, end), ctx);
+    return app;
+  };
+  const app = run({});
+  assert.equal(typeof app.setActivationPolicy, 'function', 'setActivationPolicy must exist');
+  assert.equal(app.setActivationPolicy('accessory'), undefined);
+  const native = () => 'native';
+  assert.equal(run({ setActivationPolicy: native }).setActivationPolicy, native);
+});
+
+// isActive is @platform darwin too; 19.x reads it as a boolean ("is this the
+// frontmost app?") at launch. On Linux: does one of our windows have focus.
+test('the wrapper stubs app.isActive from window focus without replacing a native one', () => {
+  const wrapperPath = path.join(__dirname, '../../../stubs/frame-fix/frame-fix-wrapper.js');
+  const src = fs.readFileSync(wrapperPath, 'utf8');
+  const start = src.indexOf("const { systemPreferences, app: _earlyApp } = require('electron');");
+  const end = src.indexOf('// Inject frame fix and Cowork support before main app loads');
+  assert.ok(start !== -1 && end > start, 'early stub block not found');
+  let focused = null;
+  const run = (app, extra = {}) => {
+    const ctx = {
+      require: (id) => (id === 'electron' ? { systemPreferences: {}, app, ...extra } : require(id)),
+      process, console, Promise,
+    };
+    vm.runInNewContext(src.slice(start, end), ctx);
+    return app;
+  };
+  const app = run({}, { BaseWindow: { getFocusedWindow: () => focused } });
+  assert.equal(typeof app.isActive, 'function');
+  assert.equal(app.isActive(), false);
+  focused = {};
+  assert.equal(app.isActive(), true);
+  assert.equal(run({}).isActive(), false, 'no window class: not active, never throws');
+  // BrowserWindow is the fallback when BaseWindow lacks getFocusedWindow.
+  const fb = run({}, { BaseWindow: {}, BrowserWindow: { getFocusedWindow: () => ({}) } });
+  assert.equal(fb.isActive(), true);
+  // A throwing getFocusedWindow answers "not active", never throws.
+  const thrower = run({}, { BaseWindow: { getFocusedWindow: () => { throw new Error('x'); } } });
+  assert.equal(thrower.isActive(), false);
+  const native = () => 'native';
+  assert.equal(run({ isActive: native }).isActive, native);
+});
+
 // The require() hook overrides some systemPreferences methods on purpose (to
 // force a Linux answer: media access denied). registerDefaults is only a
 // gap-filler, so there it must be guarded like the early block, or an Electron

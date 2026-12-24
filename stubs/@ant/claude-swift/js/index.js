@@ -48,6 +48,7 @@ const { isMountRootTooBroad } = require('../../../../cowork/mount_root_bound.js'
 const { createSessionStore } = require('../../../../cowork/session_store.js');
 const { createSessionsApi } = require('../../../../cowork/sessions_api.js');
 const { createSessionOrchestrator } = require('../../../../cowork/session_orchestrator.js');
+const { claudeSearchPaths } = require('../../../../cowork/exec_capability_registry.js');
 const { redactCredentials, redactHomeDir } = require('../../../../cowork/credential_classifier.js');
 const { wrapWithBwrap } = require('../../../../cowork/process_manager.js');
 const { classifyBridgeSpawn, planBridgeSpawn, probeBridgeSandbox } = require('../../../../cowork/bridge_sandbox.js');
@@ -239,19 +240,7 @@ function resolveClaudeBinaryPath() {
   }
 
   const home = (global.__coworkPasswdHomedir || os.userInfo().homedir);
-  const linuxCandidates = [
-    path.join(home, '.local/bin/claude'),
-    path.join(home, '.npm-global/bin/claude'),
-    '/usr/local/bin/claude',
-    '/usr/bin/claude',
-    // Linuxbrew
-    '/home/linuxbrew/.linuxbrew/bin/claude',
-    path.join(home, '.linuxbrew/bin/claude'),
-    // Version managers (mise, asdf)
-    path.join(home, '.local/share/mise/shims/claude'),
-    path.join(home, '.asdf/shims/claude'),
-  ];
-  for (const candidate of linuxCandidates) {
+  for (const candidate of claudeSearchPaths(home)) {
     try {
       if (fs.existsSync(candidate)) {
         trace('Resolved Claude binary (Linux): ' + candidate);
@@ -260,8 +249,16 @@ function resolveClaudeBinaryPath() {
     } catch (_) { /* skip */ }
   }
 
-  // Last resort: let PATH resolve it
-  trace('No Claude binary found at known paths, falling back to PATH lookup');
+  // Fall back to PATH lookup (covers nvm, volta and other version managers)
+  try {
+    const resolved = execFileSync('which', ['claude'], { encoding: 'utf8', timeout: 3000 }).trim();
+    if (resolved) {
+      trace('Resolved Claude binary (PATH): ' + resolved);
+      return resolved;
+    }
+  } catch (_) { /* not in PATH */ }
+
+  trace('No Claude binary found at known paths or in PATH');
   return 'claude';
 }
 
@@ -842,6 +839,9 @@ class SwiftAddonStub extends EventEmitter {
 
     // Desktop integration
     this.desktop = {
+      // Read as a property (not called). No macOS accessibility API on Linux,
+      // so no assistive tool is ever reported as active.
+      isAssistiveToolOn: false,
       captureScreenshot: (args) => {
         console.log('[claude-swift] desktop.captureScreenshot()', args);
         return Promise.resolve(null);
@@ -951,7 +951,6 @@ class SwiftAddonStub extends EventEmitter {
         try {
           const { execFile } = require('child_process');
           let revealDir = hostPath;
-          // Try nautilus first (GNOME), fall back to xdg-open
           let targetIsFile = false;
           try {
             const stats = fs.statSync(hostPath);
@@ -980,8 +979,22 @@ class SwiftAddonStub extends EventEmitter {
             }
           }
           if (targetIsFile) {
-            execFile('nautilus', ['--select', hostPath], (err) => {
-              if (err) {
+            // freedesktop FileManager1 works with Dolphin, Nautilus, Thunar, Nemo, etc.
+            // dbus-send splits array:string: at commas and pathToFileURL leaves
+            // them as-is, so encode them to keep the path one single item.
+            const itemUri = require('url').pathToFileURL(hostPath).href.replace(/,/g, '%2C');
+            // Without --print-reply dbus-send exits 0 even when no file manager
+            // provides the service, and the xdg-open fallback would never run.
+            execFile('dbus-send', [
+              '--session', '--print-reply', '--reply-timeout=5000',
+              '--dest=org.freedesktop.FileManager1',
+              '--type=method_call', '/org/freedesktop/FileManager1',
+              'org.freedesktop.FileManager1.ShowItems',
+              'array:string:' + itemUri, 'string:',
+            ], (err, _stdout, stderr) => {
+              // No reply in time means the file manager is still starting and
+              // will show the item; opening the folder too gives two windows.
+              if (err && !/\.NoReply\b/.test(stderr)) {
                 execFile('xdg-open', [revealDir], () => {});
               }
             });
@@ -1132,6 +1145,36 @@ class SwiftAddonStub extends EventEmitter {
       },
     };
 
+    // Memory-pressure events and the network path monitor (asar 19.x). No
+    // Linux source is wired up, so subscribe() reports false: the app then
+    // records no pressure telemetry and treats the network as neither Low
+    // Data nor metered. It only calls unsubscribe()/awakeMilliseconds()
+    // after a successful subscribe, so those are deliberately absent.
+    this.memoryPressure = {
+      subscribe: (listener) => false,
+    };
+    this.networkPath = {
+      subscribe: (listener) => false,
+    };
+
+    // Updater (asar 19.x): macOS ShipIt staging. Linux has no ShipIt job; an
+    // empty info object has no `label`, so the caller logs "no bundle
+    // identifier" and skips the unstage. removeShipItJob() answers in the
+    // shape its caller reads (`.removed`, `.error`): nothing was removed.
+    this.updater = {
+      getShipItJobInfo: () => ({}),
+      removeShipItJob: () => ({ removed: false }),
+    };
+
+    // Feature groups (asar 19.x): nativeGroup(name) hands out an object of
+    // native functions per feature (sableOtter, harbor, artifactApps, ...).
+    // None exist on Linux. Callers test for undefined (e.g. harbor uses
+    // `!== void 0`), so null would wrongly report the group as present.
+    this.nativeGroup = (name) => {
+      trace('nativeGroup(' + String(name) + ') -> undefined');
+      return undefined;
+    };
+
     // Midnight Owl (scheduling/time-based features)
     this.midnightOwl = {
       isEnabled: () => false,
@@ -1156,6 +1199,12 @@ class SwiftAddonStub extends EventEmitter {
         console.log('[claude-swift] vm.isSupported() called - returning true');
         trace('vm.isSupported() called');
         return true;
+      },
+      // asar 19.x probes VM support once per app version and caches the
+      // string; "supported" matches the patched platform gate.
+      isVirtualizationSupported: async () => {
+        trace('vm.isVirtualizationSupported() called');
+        return 'supported';
       },
       isGuestConnected: (() => {
         let _lastLog = 0;

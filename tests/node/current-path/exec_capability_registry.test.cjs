@@ -5,7 +5,9 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createExecCapabilityRegistry, realpathSafe, existsExecutable } = require(
+const {
+  claudeSearchPaths, createExecCapabilityRegistry, realpathSafe, existsExecutable,
+} = require(
   path.resolve(__dirname, '../../../stubs/cowork/exec_capability_registry.js')
 );
 
@@ -46,6 +48,97 @@ function declaredServer(t, name) {
 }
 
 describe('exec_capability_registry', () => {
+  describe('names the asar looks up on PATH', () => {
+    function fixture(t) {
+      const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'exec-cap-path-')));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const tool = (rel) => {
+        const file = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '#!/bin/sh\n', { mode: 0o755 });
+        return file;
+      };
+      const ours = tool('ours/npx');
+      const nvm = tool('nvm/npx');
+      fs.mkdirSync(path.join(dir, 'config', 'Claude'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'config', 'Claude', 'claude_desktop_config.json'),
+        JSON.stringify({ mcpServers: { s: { command: 'npx' } } }));
+      const registry = createExecCapabilityRegistry({
+        homedir: dir,
+        resolveClaudeBinaryPath: () => null,
+        env: { PATH: path.join(dir, 'ours'), XDG_CONFIG_HOME: path.join(dir, 'config') },
+      });
+      return { dir, tool, ours, nvm, registry };
+    }
+
+    it('judges the file a bare name leads to', (t) => {
+      const { dir, tool, registry } = fixture(t);
+      tool('stray/tool');
+      const ask = (argv, pathEnv) => registry.resolveDisclaimerCommand(argv, { pathEnv });
+      assert.match(ask(['--', 'git', 'status'], '/usr/bin').cmd, /git$/);
+      assert.strictEqual(ask(['--', 'tool'], path.join(dir, 'stray')), null);
+      assert.strictEqual(ask(['--', 'git'], undefined), null, 'no PATH, no lookup');
+      assert.strictEqual(ask(['--', 'git'], ':.:usr/bin'), null, 'relative entries are skipped');
+    });
+
+    // snap, mise and busybox are one program that acts as the tool it was
+    // called as: /snap/bin/gh links to /usr/bin/snap.
+    it('runs the admitted file under the name the link gave it', (t) => {
+      const { dir, registry } = fixture(t);
+      const link = path.join(dir, 'snap', 'gh');
+      fs.mkdirSync(path.dirname(link));
+      fs.symlinkSync('/usr/bin/env', link);
+      const target = fs.realpathSync('/usr/bin/env');
+      const expected = { cmd: target, argv0: link, rest: ['auth'] };
+      assert.deepStrictEqual(
+        registry.resolveDisclaimerCommand(['--', 'gh', 'auth'], { pathEnv: path.dirname(link) }), expected);
+      assert.deepStrictEqual(registry.resolveDisclaimerCommand(['--', link, 'auth']), expected);
+      const git = registry.resolveDisclaimerCommand(['--', 'git'], { pathEnv: '/usr/bin' });
+      assert.strictEqual(git.argv0, git.cmd, 'same name, nothing to pass on');
+    });
+
+    it('passes over a refused copy to an admitted one further down PATH', (t) => {
+      const { dir, tool, registry } = fixture(t);
+      const own = tool('home-bin/git');
+      const { cmd } = registry.resolveDisclaimerCommand(
+        ['--', 'git'], { pathEnv: path.join(dir, 'home-bin') + ':/usr/bin' });
+      assert.notStrictEqual(cmd, own, 'the refused copy never runs');
+      assert.strictEqual(cmd, registry.resolve('/usr/bin/git').cmd);
+    });
+
+    // The doctor and claude-swift accept these places, so a wrapped spawn must.
+    it('finds a Claude CLI installed by npm or only on our own PATH', (t) => {
+      if (claudeSearchPaths('/nonexistent').some(existsExecutable)) {
+        t.skip('this host has a system-wide claude');
+        return;
+      }
+      const { dir, tool } = fixture(t);
+      const onPath = tool('nvm/claude');
+      const ask = (env, spawnPath) => createExecCapabilityRegistry({ homedir: dir, env })
+        .resolveDisclaimerCommand(['--', '/x/claude-code/1/claude'], { pathEnv: spawnPath });
+      assert.strictEqual(ask({ PATH: path.dirname(onPath) }).cmd, onPath);
+      assert.strictEqual(ask({ PATH: '/usr/bin' }, path.dirname(onPath)), null,
+        'the PATH of the spawn does not choose the Claude CLI');
+      const npm = tool('.npm-global/bin/claude');
+      assert.strictEqual(ask({ PATH: path.dirname(onPath) }).cmd, npm);
+    });
+
+    it('leaves the arguments of an unflagged command alone', (t) => {
+      const { registry } = fixture(t);
+      const { rest } = registry.resolveDisclaimerCommand(
+        ['/usr/bin/git', 'diff', '--', 'bash'], { pathEnv: '/usr/bin' });
+      assert.deepStrictEqual(rest, ['diff', '--', 'bash']);
+    });
+
+    // The login shell's PATH puts nvm's npx first. Admitting whatever `npx` the
+    // spawn found would let any PATH choose the binary.
+    it('runs the declared copy, not another copy of the same name', (t) => {
+      const { ours, nvm, registry } = fixture(t);
+      assert.strictEqual(registry.resolve(ours).cmd, ours);
+      assert.strictEqual(registry.resolve(nvm).cmd, ours);
+    });
+  });
+
   describe('realpathSafe', () => {
     it('rejects non-strings', () => {
       assert.strictEqual(realpathSafe(null), null);
@@ -121,6 +214,41 @@ describe('exec_capability_registry', () => {
     });
 
     describe('resolve', () => {
+      // openSUSE ships /usr/bin/git as a symlink to /usr/libexec/git/git.
+      // resolve() looks binaries up by their realpath, so the index of
+      // declared system paths must also know where those paths lead, or git
+      // is blocked on such distros. fs is replaced to model that layout, and
+      // who owns the target, on any host.
+      function resolveSymlinkedGit(t, target, owner) {
+        const { realpathSync, lstatSync } = fs;
+        t.after(() => { Object.assign(fs, { realpathSync, lstatSync }); });
+        fs.realpathSync = (p, ...rest) => (
+          p === '/usr/bin/git' || p === target ? target : realpathSync(p, ...rest));
+        fs.lstatSync = (p, ...rest) => (
+          target.startsWith(p) ? { uid: 0, mode: 0o755, ...owner[p] } : lstatSync(p, ...rest));
+        return createExecCapabilityRegistry({
+          homedir: os.homedir(),
+          resolveClaudeBinaryPath: () => null,
+        }).resolve('/usr/bin/git', ['status']);
+      }
+
+      it('resolves a declared system path that is a symlink elsewhere', (t) => {
+        const result = resolveSymlinkedGit(t, '/usr/libexec/git/git', {});
+        assert.ok(result, 'a symlinked /usr/bin/git must not be blocked');
+        assert.strictEqual(result.capabilityId, 'system-git');
+        assert.strictEqual(result.cmd, '/usr/libexec/git/git');
+      });
+
+      for (const [what, owner] of [
+        ['the target belongs to a user', { '/opt/git/git': { uid: 1000 } }],
+        ['others can write to the target', { '/opt/git/git': { mode: 0o775 } }],
+        ['a directory above it belongs to a user', { '/opt/git': { uid: 1000 } }],
+      ]) {
+        it('does not follow a declared system path when ' + what, (t) => {
+          assert.strictEqual(resolveSymlinkedGit(t, '/opt/git/git', owner), null);
+        });
+      }
+
       it('rejects null/undefined/empty', () => {
         assert.strictEqual(registry.resolve(null, []), null);
         assert.strictEqual(registry.resolve(undefined, []), null);
@@ -330,7 +458,9 @@ describe('exec_capability_registry', () => {
         if (!git) return t.skip('no git at any SYSTEM_PATHS location');
         const result = registry.resolveDisclaimerCommand([git, 'status']);
         assert.ok(result);
-        assert.strictEqual(result.cmd, git);
+        // System binaries are spawned by realpath (the file that was admitted),
+        // which differs from the declared path where it is a symlink (openSUSE).
+        assert.strictEqual(result.cmd, fs.realpathSync(git));
         assert.deepStrictEqual(result.rest, ['status']);
       });
 
@@ -485,6 +615,22 @@ describe('exec_capability_registry', () => {
         const result = makeRegistry(tmpHome).resolve(server, []);
         assert.ok(result, 'project-scoped .mcp.json declarations must count');
         assert.strictEqual(result.capabilityId, 'user-mcp');
+      });
+
+      it('notices a change to a project .mcp.json while running', (t) => {
+        const { registry, server, tmpHome } = declaredServer(t, 'file-mcp');
+        const projectRoot = path.join(tmpHome, 'proj');
+        const projectConfig = path.join(projectRoot, '.mcp.json');
+        const declare = (mcpServers) => fs.writeFileSync(projectConfig, JSON.stringify({ mcpServers }));
+        writeDesktopConfig(tmpHome, {});
+        fs.mkdirSync(projectRoot);
+        fs.writeFileSync(path.join(tmpHome, '.claude.json'),
+          JSON.stringify({ projects: { [projectRoot]: {} } }));
+        assert.strictEqual(registry.resolve(server), null, 'no .mcp.json yet');
+        declare({ files: { command: server } });
+        assert.ok(registry.resolve(server), 'a new declaration counts at once');
+        declare({});
+        assert.strictEqual(registry.resolve(server), null, 'a removed one stops at once');
       });
 
       it('blocks a dangling declaration (target must exist)', (t) => {

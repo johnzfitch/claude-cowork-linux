@@ -55,13 +55,30 @@ function text(value) {
   return { isText: true, nodeValue: value, parentElement: null };
 }
 
-function elem(children) {
+function elem(children, tagName = 'div') {
   const node = {
     isText: false,
+    tagName: tagName.toUpperCase(),
+    attributes: {},
     children: [],
     parentElement: null,
     get textContent() {
       return collect(this);
+    },
+    set textContent(value) {
+      const child = text(value);
+      child.parentElement = this;
+      this.children = [child];
+    },
+    setAttribute(name, value) {
+      this.attributes[name] = String(value);
+    },
+    insertBefore(newNode, referenceNode) {
+      const index = this.children.indexOf(referenceNode);
+      assert.ok(index !== -1, 'insertBefore reference must be a child of this element');
+      newNode.parentElement = this;
+      this.children.splice(index, 0, newNode);
+      return newNode;
     },
   };
   for (const child of children) {
@@ -96,6 +113,9 @@ function makePage(body) {
     document: {
       get body() {
         return state.body;
+      },
+      createElement(tagName) {
+        return elem([], tagName);
       },
       createTreeWalker(root) {
         state.walks++;
@@ -140,21 +160,51 @@ function makePage(body) {
   return state;
 }
 
-const STRUCK_MAC = 'M̶a̶c̶';
-
 function welcomeHeading() {
   const mac = text('Mac');
-  const heading = elem([text('Claude for '), mac]);
-  return { body: elem([heading]), mac };
+  const heading = elem([text('Claude for '), mac], 'h1');
+  return { body: elem([heading]), heading, mac };
 }
 
 // ── Output ──────────────────────────────────────────────────────────────────
 
-test('rewrites the heading text node to a struck Mac plus Linux', () => {
-  const { body, mac } = welcomeHeading();
+test('strikes Mac with an <s> element and appends Linux', () => {
+  const { body, heading, mac } = welcomeHeading();
   const page = makePage(body);
   page.run();
-  assert.equal(mac.nodeValue, STRUCK_MAC + ' Linux');
+
+  assert.equal(heading.textContent, 'Claude for Mac Linux');
+  // React's own text node stays in place and only changes value, so React can
+  // still reconcile it on a later render.
+  assert.equal(mac.nodeValue, ' Linux');
+  assert.equal(heading.children[2], mac);
+
+  const struck = heading.children[1];
+  assert.equal(struck.tagName, 'S');
+  assert.equal(struck.textContent, 'Mac');
+  // Screen readers should announce "Claude for Linux", not "Mac Linux".
+  assert.equal(struck.attributes['aria-hidden'], 'true');
+});
+
+test('uses no U+0336 combining overlay, which the heading font cannot render', () => {
+  const { body, heading } = welcomeHeading();
+  const page = makePage(body);
+  page.run();
+  // The web font of the heading has no glyph for U+0336 and Chromium does not
+  // fall back per combining mark, so every overlay showed up as a tofu box.
+  assert.ok(!heading.textContent.includes('\u0336'));
+  assert.ok(!buildScript().includes('u0336'));
+});
+
+test('a second injection leaves an already rewritten heading alone', () => {
+  const { body, heading } = welcomeHeading();
+  const page = makePage(body);
+  page.run();
+  page.run();
+  // dom-ready and did-navigate both inject; the heading must not gain a
+  // second struck "Mac".
+  assert.equal(heading.textContent, 'Claude for Mac Linux');
+  assert.equal(heading.children.length, 3);
 });
 
 test('leaves a bare "Mac" alone when no ancestor reads "Claude for Mac"', () => {
@@ -206,12 +256,12 @@ test('a heading that arrives later is rewritten, then the observer stops', () =>
   const observer = page.observers[0];
   assert.equal(observer.connected, true);
 
-  const { body, mac } = welcomeHeading();
+  const { body, heading } = welcomeHeading();
   page.body = body;
   observer.callback([], observer);
   page.flushFrames();
 
-  assert.equal(mac.nodeValue, STRUCK_MAC + ' Linux');
+  assert.equal(heading.textContent, 'Claude for Mac Linux');
   assert.equal(observer.connected, false, 'must disconnect once the rewrite lands');
   assert.equal(page.sandbox.window.__coworkMacLinuxObserver, null);
 });

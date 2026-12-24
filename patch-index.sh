@@ -57,6 +57,9 @@
 #   patch_index_verify_syntax
 #       node --check every file in INDEX_TARGETS. Warns and returns 0 by
 #       default; returns 1 on a parse error when PATCH_INDEX_STRICT_SYNTAX=1.
+#       PATCH_INDEX_ELECTRON=<electron> also accepts what that Electron parses.
+#       PATCH_INDEX_SYNTAX_STAMP=<file> skips files older than the last clean
+#       check, which that file records.
 #
 #   patch_index_apply_all <build_dir>
 #       collect targets -> every pass, in order -> mainView.js -> verify syntax.
@@ -64,13 +67,14 @@
 #
 # RETURN CONTRACT
 # ---------------
-# The syntax check is the ONLY thing that can make any of these return non-zero,
-# and only when the caller opts in with PATCH_INDEX_STRICT_SYNTAX=1. Everything
-# else returns 0 unconditionally -- in particular a pass that matches nothing is
-# not an error. PKGBUILD's build() runs under makepkg's `set -e`, so a function
-# whose last command is a failing test (the `[ -n "$matched" ] && echo` shape
-# launch.sh used) would abort the package build the first time a pass
-# legitimately found nothing.
+# A syntax check is the ONLY thing that can make any of these return non-zero
+# (patch_index_verify_syntax, or a pass in patch_index_apply_all that dropped a
+# rewrite because it failed node --check), and only when the caller opts in
+# with PATCH_INDEX_STRICT_SYNTAX=1. Everything else returns 0 unconditionally
+# -- in particular a pass that matches nothing is not an error. PKGBUILD's
+# build() runs under makepkg's `set -e`, so a function whose last command is
+# a failing test (the `[ -n "$matched" ] && echo` shape launch.sh used) would
+# abort the package build the first time a pass legitimately found nothing.
 #
 # ADDING A PASS
 # -------------
@@ -151,15 +155,21 @@ patch_index() {
 # should not refuse to start an app that would otherwise work.
 patch_index_verify_syntax() {
   command -v node >/dev/null 2>&1 || return 0
-  local f bad=0
+  local f bad=0 stamp="${PATCH_INDEX_SYNTAX_STAMP:-}"
+  local -a todo=() rest
+  for f in "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}"; do
+    # -nt is also true when there is no stamp yet.
+    [ -f "$f" ] && { [ -z "$stamp" ] || [ "$f" -nt "$stamp" ]; } && todo+=("$f")
+  done
   # A node process per file took 23 s for the ~1000 chunks of 19.x, on every
   # launch. So parse them all in one process first, the way node --check parses
   # CommonJS, and run node --check only on what that did not accept. If the one
   # process fails, nothing is accepted and every file gets the full check.
-  local -A parsed=()
-  while IFS= read -r -d '' f; do
-    parsed["$f"]=1
-  done < <(printf '%s\0' "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}" | node -e '
+  #
+  # Then the same with Electron's own Node, when the caller names it: that is
+  # what runs these files, and it can be newer than the installed Node. 19.x
+  # uses `using`, which Node 22 rejects -- 116 false alarms and 4 s per launch.
+  local parser='
     const fs = require("fs"), vm = require("vm");
     const params = ["exports", "require", "module", "__filename", "__dirname"];
     for (const file of fs.readFileSync(0, "utf8").split("\0").filter(Boolean)) {
@@ -167,15 +177,31 @@ patch_index_verify_syntax() {
         vm.compileFunction(fs.readFileSync(file, "utf8"), params, { filename: file });
       } catch { continue; }
       fs.writeSync(1, file + "\0");
-    }' 2>/dev/null)
-  for f in "${INDEX_TARGETS[@]+"${INDEX_TARGETS[@]}"}"; do
-    [ -f "$f" ] || continue
-    [ -z "${parsed["$f"]:-}" ] || continue
+    }'
+  local engine
+  for engine in node "${PATCH_INDEX_ELECTRON:-}"; do
+    [ -n "$engine" ] && [ "${#todo[@]}" -gt 0 ] || continue
+    local -A parsed=()
+    while IFS= read -r -d '' f; do
+      parsed["$f"]=1
+    done < <(printf '%s\0' "${todo[@]}" |
+             ELECTRON_RUN_AS_NODE=1 timeout 60 "$engine" -e "$parser" 2>/dev/null)
+    rest=()
+    for f in "${todo[@]}"; do
+      [ -n "${parsed["$f"]:-}" ] || rest+=("$f")
+    done
+    todo=("${rest[@]+"${rest[@]}"}")
+  done
+  for f in "${todo[@]+"${todo[@]}"}"; do
     if ! node --check "$f" 2>/dev/null; then
       echo "WARNING: $f fails node --check after patching" >&2
       bad=$((bad + 1))
     fi
   done
+  # Only a clean check moves the stamp, so a broken file is named every time.
+  if [ "$bad" -eq 0 ] && [ -n "$stamp" ]; then
+    touch "$stamp" 2>/dev/null || true
+  fi
   if [ "$bad" -gt 0 ]; then
     echo "WARNING: $bad patched chunk(s) failed syntax check" >&2
     [ "${PATCH_INDEX_STRICT_SYNTAX:-0}" = "1" ] && return 1
@@ -224,6 +250,79 @@ patch_index_apply_all() {
   # path the asar chose (claude-code-vm/<ver>/claude, a macOS .app path). Taking
   # the identity branch hands the SDK the asar's path unchanged and regresses
   # #132. See resolveDisclaimerCommand in stubs/cowork/exec_capability_registry.js.
+  #
+  # The same goes for the worker bundles, where 2.x made the wrap unconditional,
+  # and for the 19.x hook that reroutes script spawns into the helper: both are
+  # answered at spawn time by stubs/cowork/spawn_gate.js, not patched here.
+
+  # claude-ui:// internal windows vs the main-process IPC validators (19.x+).
+  # Internal windows (title bar, about, find-in-page, quick, buddy, config
+  # template, local-exec consent) load claude-ui://bundle/... -- a registered
+  # standard+secure scheme with a real origin, and no file:// path is left.
+  # Their preloads accept that origin unconditionally, but two main-process
+  # validators (DesktopIntl's, and LocalExecConsent's `choose`) accept it only
+  # when app.isPackaged===!0 and instead accept ANY top-level localhost page
+  # when isPackaged===!1 (the bundle's dev mode). This launcher runs the asar
+  # unpackaged, so the real internal windows are refused -- the consent prompt
+  # times out and the MCP connection it guards ends refused -- while a
+  # localhost page would pass. Restore the packaged semantics at those sites:
+  #   ORIGIN==="claude-ui://bundle"&&X.app.isPackaged===!0  -> ORIGIN==="claude-ui://bundle"
+  #   X.hostname==="localhost"&&Y.app.isPackaged===!1       -> !1
+  # (X may be a dotted member chain, a.b.hostname.) The surrounding
+  # parent===null and opaque-origin checks are untouched. Only these two
+  # validators change; other unpackaged-mode leniencies in the bundle are left
+  # alone. Do NOT spoof isPackaged instead: ~100 references branch on it
+  # (updater, env scrub, helper and resource paths). Not a patch_index call:
+  # the two substitutions must land together, and the file gets a marker so a
+  # later run can tell "already patched" from "shape changed" (the scheme
+  # literal survives the rewrite). Index chunks only, quote-agnostic, node
+  # --checked (a failing rewrite is restored from a backup kept OUTSIDE the
+  # build tree, and fails the function under PATCH_INDEX_STRICT_SYNTAX=1),
+  # self-disarming.
+  local CLAUDE_UI_NEEDLE='["`]claude-ui://bundle["`]&&[A-Za-z0-9_$]+\.app\.isPackaged===!0'
+  local _cu_file _cu_bak _cu_matched="" _syntax_bad=""
+  while IFS= read -r _cu_file; do
+    [ -n "$_cu_file" ] || continue
+    _cu_matched=1
+    echo "Patching claude-ui:// origin validators to packaged semantics (${_cu_file#"$build_dir"/})..."
+    if ! _cu_bak="$(mktemp "${TMPDIR:-/tmp}/cowork-cu-bak.XXXXXX")" || ! cp -p "$_cu_file" "$_cu_bak"; then
+      echo "WARNING: $_cu_file: could not back it up -- claude-ui origin patch skipped" >&2
+      [ -n "$_cu_bak" ] && rm -f "$_cu_bak"
+      continue
+    fi
+    sed -E -i \
+      -e 's/(["`]claude-ui:\/\/bundle["`])&&[A-Za-z0-9_$]+\.app\.isPackaged===!0/\1/g' \
+      -e 's/[A-Za-z0-9_$.]+\.hostname===["`]localhost["`]&&[A-Za-z0-9_$]+\.app\.isPackaged===!1/!1/g' \
+      "$_cu_file"
+    printf '\n/*cowork-claude-ui-origin-patched*/\n' >> "$_cu_file"
+    # 19.x chunks use syntax (`using`) that Node 22 rejects before any patch, so
+    # a failure only counts against the rewrite if the original parsed.
+    if command -v node >/dev/null 2>&1 && ! node --check "$_cu_file" 2>/dev/null &&
+       node --check - < "$_cu_bak" 2>/dev/null; then
+      echo "WARNING: $_cu_file fails node --check after the claude-ui origin patch -- restored" >&2
+      cp -p "$_cu_bak" "$_cu_file"
+      _syntax_bad=1
+    fi
+    rm -f "$_cu_bak"
+  done < <(find "$build_dir" -maxdepth 1 -type f -name 'index*.js' -exec grep -lE "$CLAUDE_UI_NEEDLE" {} + 2>/dev/null | sort)
+  # Only a tree that uses the scheme can miss it.
+  if [ -z "$_cu_matched" ] && [ "$PATCH_INDEX_WARN_ON_MISS" != "0" ] &&
+     find "$build_dir" -maxdepth 1 -type f -name 'index*.js' -exec grep -lF 'claude-ui://bundle' {} + 2>/dev/null | grep -q . &&
+     ! find "$build_dir" -maxdepth 1 -type f -name 'index*.js' -exec grep -lF 'cowork-claude-ui-origin-patched' {} + 2>/dev/null | grep -q .; then
+    echo "WARNING: claude-ui:// isPackaged validator not found in any $build_dir/index*.js -- internal windows may be refused by DesktopIntl/LocalExecConsent" >&2
+  fi
+
+  # The accepting half above and the localhost half need not sit in one file or
+  # keep one operand order. If a localhost bypass is left anywhere in a tree that
+  # uses the scheme, say so, or the marker would claim more than was done.
+  local _cu_gate='[A-Za-z0-9_$]+\.app\.isPackaged===!1'
+  local _cu_host='[A-Za-z0-9_$.]+\.hostname===["`]localhost["`]'
+  if find "$build_dir" -maxdepth 1 -type f -name 'index*.js' -exec grep -lF 'claude-ui://bundle' {} + 2>/dev/null | grep -q .; then
+    while IFS= read -r _cu_file; do
+      echo "WARNING: $_cu_file still accepts any localhost page as an internal window (unpackaged-mode check not recognised)" >&2
+    done < <(find "$build_dir" -maxdepth 1 -type f -name 'index*.js' \
+               -exec grep -lE "$_cu_host&&$_cu_gate|$_cu_gate&&$_cu_host" {} + 2>/dev/null | sort)
+  fi
 
   # Fix macOS Handoff API: invalidateCurrentActivity() and setUserActivity() are
   # macOS-only Electron APIs that crash on Linux. Replace with safe no-op fallbacks.
@@ -350,5 +449,10 @@ patch_index_apply_all() {
   fi
 
   patch_index_verify_syntax || return 1
+  # The claude-ui pass checks its own rewrite and drops one that does not parse;
+  # in strict mode a dropped rewrite fails the build like any other syntax error.
+  if [ -n "$_syntax_bad" ] && [ "${PATCH_INDEX_STRICT_SYNTAX:-0}" = "1" ]; then
+    return 1
+  fi
   return 0
 }

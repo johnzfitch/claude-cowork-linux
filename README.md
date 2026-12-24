@@ -62,7 +62,8 @@ Claude Cowork is the Claude Desktop mode that works inside a folder you point it
 | **Ubuntu 22.04+** | GNOME / X11, WSLg | Reported working | gnome-keyring provides SecretService; see [WSL2 notes](#-troubleshooting) |
 | **CachyOS** | KDE Plasma (Wayland) | Reported working | Asar 1.40609.0 |
 | **Debian 12+** | Any | Expected | `p7zip-full` from apt |
-| **openSUSE** | Any | Tested | Uses the `7zip` package (not `p7zip`) and `nodejs-default` |
+| **openSUSE Tumbleweed** | KDE Plasma (Wayland) | Tested | Uses the `7zip` package (not `p7zip`) and `nodejs-default`; KDE Wallet via SecretService |
+| **openSUSE Leap** | Any | Expected | Only `p7zip` is packaged; install `nodejs22` and `npm22` |
 | **NixOS** | Any | Packaged | Nix flake ([Method 4](#method-4-nix-flake-nixos)); `install.sh` does not work on NixOS |
 
 "Reported working" rows come from contributor reports recorded in [COMPAT.md][compat], not from a maintainer test run.
@@ -189,7 +190,7 @@ This pulls the latest scripts and stubs into the install directory, then re-fetc
 │  ├── AuthRequest → system browser (xdg-open), origin-checked     │
 │  └── safe_fs.js → openRootDir / *Beneath containment             │
 ├──────────────────────────────────────────────────────────────────┤
-│  stubs/cowork/  orchestration layer (31 modules)                 │
+│  stubs/cowork/  orchestration layer (33 modules)                 │
 │  ├── sessions & processes   ├── IPC                              │
 │  ├── paths & files          └── security policy                  │
 ├──────────────────────────────────────────────────────────────────┤
@@ -255,7 +256,7 @@ Upstream, `@ant/claude-swift` drives Apple's Virtualization framework. The stub 
 <details>
 <summary><strong>5. Session orchestration layer</strong></summary>
 
-`stubs/cowork/` holds 29 CommonJS modules plus the plugin permission shim:
+`stubs/cowork/` holds 33 CommonJS modules plus the plugin permission shim:
 
 <dl>
 <dt>Sessions &amp; processes</dt>
@@ -263,9 +264,9 @@ Upstream, `@ant/claude-swift` drives Apple's Virtualization framework. The stub 
 <dt>IPC</dt>
 <dd><code>ipc_overrides</code>, <code>linux_ipc_stubs</code>, <code>eipc_channel</code>, <code>ipc_tap</code>, <code>bridge_canary</code>, <code>asar_adapter</code></dd>
 <dt>Paths &amp; files</dt>
-<dd><code>dirs</code> (XDG paths, VM&rarr;host translation), <code>file_identity</code>, <code>file_registry</code>, <code>file_watch_manager</code>, <code>mount_root_bound</code></dd>
+<dd><code>dirs</code> (XDG paths, VM&rarr;host translation), <code>file_identity</code>, <code>file_registry</code>, <code>file_watch_manager</code>, <code>mount_root_bound</code>, <code>curl_download</code></dd>
 <dt>Security policy</dt>
-<dd><code>exec_capability_registry</code> (the only exec admission point), <code>user_mcp_allowlist</code>, <code>env_filter</code>, <code>credential_classifier</code>, <code>auto_permissions_cap</code>, <code>tool_preflight_policy</code>, <code>scheduled_task_gate</code></dd>
+<dd><code>exec_capability_registry</code> (the only exec admission point), <code>spawn_gate</code> and <code>worker_entry</code> (put it in front of the bundle's spawns, workers included), <code>user_mcp_allowlist</code>, <code>env_filter</code>, <code>credential_classifier</code>, <code>auto_permissions_cap</code>, <code>tool_preflight_policy</code>, <code>scheduled_task_gate</code>, <code>bridge_sandbox</code></dd>
 <dt>Desktop integration</dt>
 <dd><code>portal_shortcuts</code> (Wayland GlobalShortcuts portal), <code>startup_check</code></dd>
 </dl>
@@ -286,11 +287,12 @@ $CLAUDE_CODE_PATH                                   (explicit override)
 ~/.npm-global/bin/claude
 /usr/local/bin/claude
 /usr/bin/claude
+/snap/bin/claude
 /home/linuxbrew/.linuxbrew/bin/claude
 ~/.linuxbrew/bin/claude
 ~/.local/share/mise/shims/claude
 ~/.asdf/shims/claude
-claude                                              (PATH lookup)
+which claude                                        (PATH lookup, resolved to an absolute path)
 ```
 
 Desktop-downloaded binaries that are macOS Mach-O files or symlinks are skipped, so a stale download can't cause an exit-127 session.
@@ -317,7 +319,7 @@ claude-cowork-linux/
 ├── stubs/
 │   ├── @ant/claude-swift/js/index.js   # vm.* API → session orchestrator
 │   ├── @ant/claude-native/             # index.js (auth, platform helpers), safe_fs.js
-│   ├── cowork/                         # orchestration layer (31 modules + plugin shim)
+│   ├── cowork/                         # orchestration layer (33 modules + plugin shim)
 │   └── frame-fix/                      # entry, wrapper (spoofing, API stubs), OAuth forwarder
 ├── tests/
 │   ├── node/current-path/              # 36 node:test files, 599 cases

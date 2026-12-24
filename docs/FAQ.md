@@ -512,7 +512,26 @@ sudo pacman -S libnotify
 
 # Debian/Ubuntu
 sudo apt install libnotify-bin
+
+# openSUSE
+sudo zypper install libnotify-tools
 ```
+
+`claude-desktop --doctor` reports a missing `notify-send` with the package name for your distro.
+
+</details>
+
+<details>
+<summary><strong>openSUSE notes</strong></summary>
+
+- **7-Zip**: Tumbleweed and Slowroll package it as `7zip`, Leap only as `p7zip`. `install.sh` picks whichever exists.
+- **Node.js**: current `asar` and Electron releases need Node.js 22.12 or newer. If `nodejs-default` on Leap is older, install the versioned packages from the standard repositories:
+  ```bash
+  sudo zypper install nodejs22 npm22
+  ```
+- **npm** must be installed explicitly; `nodejs-default` does not always pull it in.
+- **KDE Wallet**: `kwalletd6` exposes `org.freedesktop.secrets`, so the launcher uses the keyring instead of `--password-store=basic`.
+- **User namespaces**: Tumbleweed kernels allow unprivileged user namespaces without the `unprivileged_userns_clone` sysctl, so bubblewrap works out of the box.
 
 </details>
 

@@ -4,6 +4,7 @@ const assert = require('node:assert/strict');
 const {
   ANTHROPIC_BETA,
   buildAuthHeaders,
+  buildCurlConfig,
   buildCurlRequestArgs,
   CURL_CONNECT_TIMEOUT_SECONDS,
   CURL_MAX_TIME_SECONDS,
@@ -268,4 +269,117 @@ test('readAuthTokenFromFileDescriptor rejects fd < 3', () => {
 test('combined beta header contains both beta flags', () => {
   assert.ok(ANTHROPIC_BETA.includes('oauth-2025-04-20'));
   assert.ok(ANTHROPIC_BETA.includes('ccr-byoc-2025-07-29'));
+});
+
+// The auth token and the request body used to be curl arguments, and every
+// local user can read another process's argv through /proc/<pid>/cmdline.
+// They now travel to curl over stdin as a config file.
+test('buildCurlRequestArgs keeps the token and body out of argv', () => {
+  const request = {
+    method: 'POST',
+    url: 'https://api.anthropic.com/v1/sessions',
+    headers: buildAuthHeaders('sk-ant-oat01-secret-token', 'org-uuid'),
+    body: JSON.stringify({ title: 'private session title' }),
+  };
+  const argv = buildCurlRequestArgs(request).join('\n');
+
+  assert.ok(!argv.includes('secret-token'), 'the token must not be an argument');
+  assert.ok(!argv.includes('private session title'), 'the body must not be an argument');
+  assert.ok(!argv.includes('-H'), 'no header may be passed as an argument');
+  assert.match(argv, /--config\n-/, 'curl must read the rest from stdin');
+
+  const config = buildCurlConfig(request);
+  assert.ok(config.includes('header = "Authorization: Bearer sk-ant-oat01-secret-token"'));
+  assert.ok(config.includes('data-raw = "{\\"title\\":\\"private session title\\"}"'));
+});
+
+test('buildCurlConfig escapes what curl config quoting needs', () => {
+  const config = buildCurlConfig({
+    method: 'POST',
+    url: 'https://example.invalid/',
+    headers: {},
+    body: 'a"b\\c\td\ne\rf',
+  });
+  // One logical line per option: raw newlines would start a new option.
+  const dataLine = config.split('\n').find((line) => line.startsWith('data-raw = '));
+  assert.equal(dataLine, 'data-raw = "a\\"b\\\\c\\td\\ne\\rf"');
+});
+
+// End to end against a real curl: the config must reach the server intact.
+// execFileSync blocks this process's event loop, so the echo server runs in
+// a child process.
+test('defaultRequestSync delivers headers and body through curl stdin', async (t) => {
+  const { spawn, execFileSync } = require('child_process');
+  try {
+    execFileSync('curl', ['--version'], { stdio: 'ignore' });
+  } catch (_) {
+    t.skip('curl is not installed');
+    return;
+  }
+
+  const serverSource = `
+    const http = require('http');
+    const server = http.createServer((req, res) => {
+      let body = '';
+      req.setEncoding('utf8');
+      req.on('data', (chunk) => { body += chunk; });
+      req.on('end', () => {
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ method: req.method, headers: req.headers, body }));
+      });
+    });
+    server.listen(0, '127.0.0.1', () => console.log(server.address().port));
+  `;
+  const server = spawn(process.execPath, ['-e', serverSource], { stdio: ['ignore', 'pipe', 'inherit'] });
+  t.after(() => server.kill());
+  const port = await new Promise((resolve, reject) => {
+    server.stdout.once('data', (chunk) => resolve(Number(String(chunk).trim())));
+    server.once('error', reject);
+  });
+
+  const api = createSessionsApi({
+    baseUrl: `http://127.0.0.1:${port}`,
+    authToken: 'sk-ant-oat01-secret-token',
+    organizationUuid: 'org-uuid',
+  });
+  const payload = { title: 'Quote " backslash \\ umlaut ä', nested: { tab: 'a\tb' } };
+  const result = api.requestJson('POST', '/v1/sessions', payload);
+
+  assert.equal(result.success, true, result.error);
+  const echoed = result.response;
+  assert.equal(echoed.method, 'POST');
+  assert.equal(echoed.headers.authorization, 'Bearer sk-ant-oat01-secret-token');
+  assert.equal(echoed.headers['x-organization-uuid'], 'org-uuid');
+  assert.equal(echoed.headers['content-type'], 'application/json');
+  assert.deepEqual(JSON.parse(echoed.body), payload);
+});
+
+test('a failed curl reports only its exit status', () => {
+  const api = createSessionsApi({
+    // Port 9 (discard) on loopback is closed on any sane test host.
+    baseUrl: 'http://127.0.0.1:9',
+    authToken: 'sk-ant-oat01-secret-token',
+  });
+  const result = api.requestJson('POST', '/v1/sessions', { title: 'private session title' });
+
+  assert.equal(result.success, false);
+  assert.match(result.error, /^POST \/v1\/sessions: curl request failed \(exit \d+\)$/);
+  assert.ok(!result.error.includes('secret-token'));
+});
+
+// execFileSync copies a child's stderr to ours unless told not to, and drops
+// the reason when curl never ran.
+test('a failed curl prints nothing and a missing one is named', () => {
+  const script = `
+    const { createSessionsApi } = require(${JSON.stringify(require.resolve('../../../stubs/cowork/sessions_api.js'))});
+    const api = createSessionsApi({ baseUrl: 'http://127.0.0.1:9', authToken: 'sk-ant-oat01-secret-token' });
+    const refused = api.requestJson('GET', '/x').error;
+    process.env.PATH = '/nonexistent';
+    console.log(JSON.stringify([refused, api.requestJson('GET', '/x').error]));
+  `;
+  const child = require('child_process').spawnSync(process.execPath, ['-e', script], { encoding: 'utf8' });
+  const [refused, missing] = JSON.parse(child.stdout);
+  assert.match(refused, /\(exit \d+\)$/);
+  assert.match(missing, /\(ENOENT\)$/);
+  assert.equal(child.stderr, '');
 });
