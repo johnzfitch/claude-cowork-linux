@@ -5,7 +5,9 @@ const assert = require('node:assert/strict');
 const fs = require('fs');
 const os = require('os');
 const path = require('path');
-const { createExecCapabilityRegistry, realpathSafe, existsExecutable } = require(
+const {
+  claudeSearchPaths, createExecCapabilityRegistry, realpathSafe, existsExecutable,
+} = require(
   path.resolve(__dirname, '../../../stubs/cowork/exec_capability_registry.js')
 );
 
@@ -77,6 +79,48 @@ describe('exec_capability_registry', () => {
       assert.strictEqual(ask(['--', 'tool'], path.join(dir, 'stray')), null);
       assert.strictEqual(ask(['--', 'git'], undefined), null, 'no PATH, no lookup');
       assert.strictEqual(ask(['--', 'git'], ':.:usr/bin'), null, 'relative entries are skipped');
+    });
+
+    // snap, mise and busybox are one program that acts as the tool it was
+    // called as: /snap/bin/gh links to /usr/bin/snap.
+    it('runs the admitted file under the name the link gave it', (t) => {
+      const { dir, registry } = fixture(t);
+      const link = path.join(dir, 'snap', 'gh');
+      fs.mkdirSync(path.dirname(link));
+      fs.symlinkSync('/usr/bin/env', link);
+      const target = fs.realpathSync('/usr/bin/env');
+      const expected = { cmd: target, argv0: link, rest: ['auth'] };
+      assert.deepStrictEqual(
+        registry.resolveDisclaimerCommand(['--', 'gh', 'auth'], { pathEnv: path.dirname(link) }), expected);
+      assert.deepStrictEqual(registry.resolveDisclaimerCommand(['--', link, 'auth']), expected);
+      const git = registry.resolveDisclaimerCommand(['--', 'git'], { pathEnv: '/usr/bin' });
+      assert.strictEqual(git.argv0, git.cmd, 'same name, nothing to pass on');
+    });
+
+    it('passes over a refused copy to an admitted one further down PATH', (t) => {
+      const { dir, tool, registry } = fixture(t);
+      const own = tool('home-bin/git');
+      const { cmd } = registry.resolveDisclaimerCommand(
+        ['--', 'git'], { pathEnv: path.join(dir, 'home-bin') + ':/usr/bin' });
+      assert.notStrictEqual(cmd, own, 'the refused copy never runs');
+      assert.strictEqual(cmd, registry.resolve('/usr/bin/git').cmd);
+    });
+
+    // The doctor and claude-swift accept these places, so a wrapped spawn must.
+    it('finds a Claude CLI installed by npm or only on our own PATH', (t) => {
+      if (claudeSearchPaths('/nonexistent').some(existsExecutable)) {
+        t.skip('this host has a system-wide claude');
+        return;
+      }
+      const { dir, tool } = fixture(t);
+      const onPath = tool('nvm/claude');
+      const ask = (env, spawnPath) => createExecCapabilityRegistry({ homedir: dir, env })
+        .resolveDisclaimerCommand(['--', '/x/claude-code/1/claude'], { pathEnv: spawnPath });
+      assert.strictEqual(ask({ PATH: path.dirname(onPath) }).cmd, onPath);
+      assert.strictEqual(ask({ PATH: '/usr/bin' }, path.dirname(onPath)), null,
+        'the PATH of the spawn does not choose the Claude CLI');
+      const npm = tool('.npm-global/bin/claude');
+      assert.strictEqual(ask({ PATH: path.dirname(onPath) }).cmd, npm);
     });
 
     it('leaves the arguments of an unflagged command alone', (t) => {
@@ -571,6 +615,22 @@ describe('exec_capability_registry', () => {
         const result = makeRegistry(tmpHome).resolve(server, []);
         assert.ok(result, 'project-scoped .mcp.json declarations must count');
         assert.strictEqual(result.capabilityId, 'user-mcp');
+      });
+
+      it('notices a change to a project .mcp.json while running', (t) => {
+        const { registry, server, tmpHome } = declaredServer(t, 'file-mcp');
+        const projectRoot = path.join(tmpHome, 'proj');
+        const projectConfig = path.join(projectRoot, '.mcp.json');
+        const declare = (mcpServers) => fs.writeFileSync(projectConfig, JSON.stringify({ mcpServers }));
+        writeDesktopConfig(tmpHome, {});
+        fs.mkdirSync(projectRoot);
+        fs.writeFileSync(path.join(tmpHome, '.claude.json'),
+          JSON.stringify({ projects: { [projectRoot]: {} } }));
+        assert.strictEqual(registry.resolve(server), null, 'no .mcp.json yet');
+        declare({ files: { command: server } });
+        assert.ok(registry.resolve(server), 'a new declaration counts at once');
+        declare({});
+        assert.strictEqual(registry.resolve(server), null, 'a removed one stops at once');
       });
 
       it('blocks a dangling declaration (target must exist)', (t) => {

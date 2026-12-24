@@ -52,20 +52,39 @@ function onlyRootCanReplace(file) {
   }
 }
 
-// First executable file called `name` on PATH, the way execvp would find it.
-// Relative and empty PATH entries are skipped: they mean "the current
+// Where the Claude Code CLI gets installed, in the order we prefer. Shared with
+// claude-swift's resolver, so a spawn through the disclaimer wrap and a Cowork
+// session look in the same places.
+function claudeSearchPaths(home) {
+  return [
+    path.join(home, '.local/bin/claude'),
+    path.join(home, '.npm-global/bin/claude'),
+    '/usr/local/bin/claude',
+    '/usr/bin/claude',
+    '/snap/bin/claude',
+    // Linuxbrew
+    '/home/linuxbrew/.linuxbrew/bin/claude',
+    path.join(home, '.linuxbrew/bin/claude'),
+    // Version managers (mise, asdf)
+    path.join(home, '.local/share/mise/shims/claude'),
+    path.join(home, '.asdf/shims/claude'),
+  ];
+}
+
+// Every executable file called `name` on PATH, in the order execvp would try
+// them. Relative and empty PATH entries are skipped: they mean "the current
 // directory", which for a worker is whatever folder is being indexed.
-function findOnPath(name, pathEnv) {
-  if (typeof pathEnv !== 'string') return null;
+function* findOnPath(name, pathEnv) {
+  if (typeof pathEnv !== 'string') return;
   for (const dir of pathEnv.split(':')) {
     if (!path.isAbsolute(dir)) continue;
     const candidate = path.join(dir, name);
     try {
       fs.accessSync(candidate, fs.constants.X_OK);
-      if (fs.statSync(candidate).isFile()) return candidate;
-    } catch (_) { /* keep looking */ }
+      if (!fs.statSync(candidate).isFile()) continue;
+    } catch (_) { continue; }
+    yield candidate;
   }
-  return null;
 }
 
 function createExecCapabilityRegistry({
@@ -133,14 +152,6 @@ function createExecCapabilityRegistry({
     '/snap/bin/',
   ]);
 
-  var CLAUDE_SEARCH_PATHS = Object.freeze([
-    home + '/.local/bin/claude',
-    home + '/.local/share/mise/shims/claude',
-    home + '/.asdf/shims/claude',
-    '/usr/local/bin/claude',
-    '/usr/bin/claude',
-  ]);
-
   var _claudeBinaryCache = undefined;
 
   function resolveClaudeCli() {
@@ -149,14 +160,11 @@ function createExecCapabilityRegistry({
       var result = resolveClaudeBinaryPath();
       if (result) { _claudeBinaryCache = result; return result; }
     }
-    for (var ci = 0; ci < CLAUDE_SEARCH_PATHS.length; ci++) {
-      if (existsExecutable(CLAUDE_SEARCH_PATHS[ci])) {
-        _claudeBinaryCache = CLAUDE_SEARCH_PATHS[ci];
-        return _claudeBinaryCache;
-      }
-    }
-    _claudeBinaryCache = null;
-    return null;
+    // Our own PATH last (nvm, volta, custom prefixes), as claude-swift and the
+    // doctor do. Never the PATH a spawn asks for.
+    _claudeBinaryCache = claudeSearchPaths(home).find(existsExecutable) ||
+      findOnPath('claude', env.PATH).next().value || null;
+    return _claudeBinaryCache;
   }
 
   // USER_MCP_PREFIXES no longer admits anything. It survives only to recognise
@@ -351,13 +359,23 @@ function createExecCapabilityRegistry({
         (/claude\.app\/Contents\/MacOS\/claude$/i.test(cmd) ||
          path.basename(cmd).toLowerCase() === 'claude')) {
       var claudePath = resolveClaudeCli();
-      return claudePath ? { cmd: claudePath, rest: rest } : null;
+      return claudePath ? { cmd: claudePath, argv0: claudePath, rest: rest } : null;
     }
-    if (typeof cmd === 'string' && cmd !== '' && cmd.indexOf('/') === -1) {
-      cmd = findOnPath(cmd, pathEnv) || cmd;
+    // A user's own copy that the registry refuses must not hide the system copy
+    // behind it, so take the first one that is admitted.
+    var bare = typeof cmd === 'string' && cmd !== '' && cmd.indexOf('/') === -1;
+    for (var asked of bare ? findOnPath(cmd, pathEnv) : [cmd]) {
+      var resolved = resolve(asked, rest);
+      if (!resolved) continue;
+      // resolve() answers with the file behind a link. Launchers such as snap,
+      // mise and busybox pick the tool by the name they were started under, so
+      // that name goes along as argv[0]; what is executed stays the file that
+      // was admitted.
+      var renamed = path.basename(resolved.cmd) !== path.basename(asked);
+      return { cmd: resolved.cmd, argv0: renamed ? asked : resolved.cmd, rest: rest };
     }
-    var resolved = resolve(cmd, rest);
-    return resolved ? { cmd: resolved.cmd, rest: rest } : null;
+    if (bare) console.warn('[exec-capability] BLOCKED (no admitted copy on PATH): ' + cmd);
+    return null;
   }
 
   function invalidateClaudeCache() {
@@ -379,6 +397,7 @@ function createExecCapabilityRegistry({
 }
 
 module.exports = Object.freeze({
+  claudeSearchPaths: claudeSearchPaths,
   createExecCapabilityRegistry: createExecCapabilityRegistry,
   lexicalSafe: lexicalSafe,
   realpathSafe: realpathSafe,

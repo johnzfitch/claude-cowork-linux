@@ -48,6 +48,7 @@ const { isMountRootTooBroad } = require('../../../../cowork/mount_root_bound.js'
 const { createSessionStore } = require('../../../../cowork/session_store.js');
 const { createSessionsApi } = require('../../../../cowork/sessions_api.js');
 const { createSessionOrchestrator } = require('../../../../cowork/session_orchestrator.js');
+const { claudeSearchPaths } = require('../../../../cowork/exec_capability_registry.js');
 const { redactCredentials, redactHomeDir } = require('../../../../cowork/credential_classifier.js');
 const { wrapWithBwrap } = require('../../../../cowork/process_manager.js');
 const { classifyBridgeSpawn, planBridgeSpawn, probeBridgeSandbox } = require('../../../../cowork/bridge_sandbox.js');
@@ -239,20 +240,7 @@ function resolveClaudeBinaryPath() {
   }
 
   const home = (global.__coworkPasswdHomedir || os.userInfo().homedir);
-  const linuxCandidates = [
-    path.join(home, '.local/bin/claude'),
-    path.join(home, '.npm-global/bin/claude'),
-    '/usr/local/bin/claude',
-    '/usr/bin/claude',
-    '/snap/bin/claude',
-    // Linuxbrew
-    '/home/linuxbrew/.linuxbrew/bin/claude',
-    path.join(home, '.linuxbrew/bin/claude'),
-    // Version managers (mise, asdf)
-    path.join(home, '.local/share/mise/shims/claude'),
-    path.join(home, '.asdf/shims/claude'),
-  ];
-  for (const candidate of linuxCandidates) {
+  for (const candidate of claudeSearchPaths(home)) {
     try {
       if (fs.existsSync(candidate)) {
         trace('Resolved Claude binary (Linux): ' + candidate);

@@ -87,12 +87,28 @@ function createUserMcpAllowlist({
     return [];
   }
 
+  function stamp(file) {
+    try {
+      var st = statSync(file);
+      return st.mtimeMs + ':' + st.size;
+    } catch (_) {
+      return 'absent';
+    }
+  }
+
   function collect() {
     var declared = [];
     var sources = primarySources();
+    // Every file this answer rests on, stamped before it is read, so a change
+    // made meanwhile is seen on the next call.
+    var stamps = new Map();
+    function read(file) {
+      stamps.set(file, stamp(file));
+      return parseJsonFile(readFileSync, file);
+    }
 
     for (var i = 0; i < sources.length; i++) {
-      var parsed = parseJsonFile(readFileSync, sources[i]);
+      var parsed = read(sources[i]);
       if (!parsed) continue;
       commandsFromServerMap(parsed.mcpServers, declared);
 
@@ -104,7 +120,7 @@ function createUserMcpAllowlist({
           if (project) commandsFromServerMap(project.mcpServers, declared);
           if (!path.isAbsolute(root)) continue;
           // <root>/.mcp.json accepts either {mcpServers:{...}} or the bare map.
-          var projectConfig = parseJsonFile(readFileSync, path.join(root, '.mcp.json'));
+          var projectConfig = read(path.join(root, '.mcp.json'));
           if (projectConfig) {
             commandsFromServerMap(projectConfig.mcpServers || projectConfig, declared);
           }
@@ -129,34 +145,19 @@ function createUserMcpAllowlist({
         } catch (_) { /* dangling declaration contributes only its literal path */ }
       }
     }
-    return { allowed: allowed, byName: byName };
+    return { allowed: allowed, byName: byName, stamps: stamps };
   }
 
-  // Recompute when any source file changes. Spawns are infrequent enough that a
+  // Recompute when any file we read (or looked for) changes: a server taken out
+  // of a project's .mcp.json must stop being admitted right away. Spawns are infrequent enough that a
   // stat per source beats a TTL that could serve a stale answer after the user
   // edits their config and retries.
   var _cache = null;
-  var _fingerprint = null;
-
-  function fingerprint() {
-    var parts = [];
-    var sources = primarySources();
-    for (var i = 0; i < sources.length; i++) {
-      try {
-        var st = statSync(sources[i]);
-        parts.push(sources[i] + ':' + st.mtimeMs + ':' + st.size);
-      } catch (_) {
-        parts.push(sources[i] + ':absent');
-      }
-    }
-    return parts.join('|');
-  }
 
   function current() {
-    var fp = fingerprint();
-    if (_cache === null || fp !== _fingerprint) {
+    if (_cache === null ||
+        Array.from(_cache.stamps).some(function (e) { return stamp(e[0]) !== e[1]; })) {
       _cache = collect();
-      _fingerprint = fp;
     }
     return _cache;
   }
@@ -175,7 +176,6 @@ function createUserMcpAllowlist({
     },
     invalidate: function () {
       _cache = null;
-      _fingerprint = null;
     },
   });
 }

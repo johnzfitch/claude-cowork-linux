@@ -22,7 +22,7 @@ function setup() {
     resolveDisclaimerCommand(args, { pathEnv } = {}) {
       asked.push({ args, pathEnv });
       const argv = args.slice(args.indexOf('--') + 1);
-      return argv[0] === '/usr/bin/git' ? { cmd: argv[0], rest: argv.slice(1) } : null;
+      return argv[0] === '/usr/bin/git' ? { cmd: argv[0], argv0: '/snap/bin/git', rest: argv.slice(1) } : null;
     },
   };
   const seen = [];
@@ -42,7 +42,7 @@ test('an admitted command replaces the helper, for that call only', () => {
   const options = wrapped('--pgroup', '--', '/usr/bin/git', 'status');
   const before = { ...options };
   assert.equal(asynchronous.spawn(options), 'spawned');
-  assert.deepEqual(seen, [{ file: '/usr/bin/git', args: ['/usr/bin/git', 'status'] }]);
+  assert.deepEqual(seen, [{ file: '/usr/bin/git', args: ['/snap/bin/git', 'status'] }]);
   assert.deepEqual(options, before, 'the caller gets its options back');
   assert.deepEqual(asked, [{ args: ['--pgroup', '--', '/usr/bin/git', 'status'], pathEnv: '/usr/bin' }]);
 });

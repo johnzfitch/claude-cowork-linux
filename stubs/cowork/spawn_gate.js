@@ -57,7 +57,7 @@ function createSpawnGate({ disclaimerBin, registry }) {
     if (!admitted) return spawn();
     const { file, args } = options;
     options.file = admitted.cmd;
-    options.args = [admitted.cmd, ...admitted.rest];
+    options.args = [admitted.argv0, ...admitted.rest];
     try {
       return spawn();
     } finally {
