@@ -113,8 +113,10 @@ function createUserMcpAllowlist({
     }
 
     var allowed = new Set();
+    var byName = new Map();
     for (var d = 0; d < declared.length; d++) {
       var candidates = resolveDeclared(declared[d]);
+      if (candidates.length && declared[d].indexOf('/') === -1) byName.set(declared[d], candidates[0]);
       for (var c = 0; c < candidates.length; c++) {
         var candidate = candidates[c];
         allowed.add(candidate);
@@ -127,7 +129,7 @@ function createUserMcpAllowlist({
         } catch (_) { /* dangling declaration contributes only its literal path */ }
       }
     }
-    return allowed;
+    return { allowed: allowed, byName: byName };
   }
 
   // Recompute when any source file changes. Spawns are infrequent enough that a
@@ -162,10 +164,14 @@ function createUserMcpAllowlist({
   return Object.freeze({
     has: function (candidatePath) {
       if (typeof candidatePath !== 'string' || candidatePath.length === 0) return false;
-      return current().has(candidatePath);
+      return current().allowed.has(candidatePath);
+    },
+    // Where a server declared by bare name resolved to, or null.
+    declaredBinary: function (name) {
+      return current().byName.get(name) || null;
     },
     snapshot: function () {
-      return Array.from(current()).sort();
+      return Array.from(current().allowed).sort();
     },
     invalidate: function () {
       _cache = null;

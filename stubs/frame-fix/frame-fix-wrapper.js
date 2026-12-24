@@ -1050,44 +1050,13 @@ try {
       fs.chmodSync(disclaimerBin, 0o555);
     } catch (_) {}
 
-    const _cp = require('child_process');
-    const _origExecFile = _cp.execFile;
-    const _origSpawn = _cp.spawn;
     const { createExecCapabilityRegistry } = require('./cowork/exec_capability_registry');
+    const { installSpawnGate } = require('./cowork/spawn_gate');
     const _execRegistry = createExecCapabilityRegistry({
       homedir: PASSWD_HOMEDIR,
     });
     global.__coworkExecRegistry = _execRegistry;
-
-    function _resolveDisclaimerArgs(file, args) {
-      if (file !== disclaimerBin) return null;
-      return _execRegistry.resolveDisclaimerCommand(args);
-    }
-
-    _cp.execFile = function(file, args, ...rest) {
-      const resolved = _resolveDisclaimerArgs(file, args);
-      if (resolved) return _origExecFile.call(_cp, resolved.cmd, resolved.rest, ...rest);
-      return _origExecFile.call(_cp, file, args, ...rest);
-    };
-    Object.assign(_cp.execFile, _origExecFile);
-
-    _cp.spawn = function(file, args, ...rest) {
-      const resolved = _resolveDisclaimerArgs(file, args);
-      if (resolved) return _origSpawn.call(_cp, resolved.cmd, resolved.rest, ...rest);
-      return _origSpawn.call(_cp, file, args, ...rest);
-    };
-    Object.assign(_cp.spawn, _origSpawn);
-
-    // The asar bundle's spawnClaudeCodeProcess (jZi) uses MI=require("node:child_process"),
-    // a different module cache entry from require("child_process"). Patch it too so the
-    // disclaimer interception applies when the Cowork tab spawns Claude Code.
-    try {
-      const _cpNode = require('node:child_process');
-      if (_cpNode !== _cp) {
-        _cpNode.spawn = _cp.spawn;
-        _cpNode.execFile = _cp.execFile;
-      }
-    } catch (_) {}
+    installSpawnGate({ disclaimerBin, registry: _execRegistry });
 
     console.log('[disclaimer] Intercepting exec calls at ' + disclaimerBin);
   }
@@ -2124,6 +2093,22 @@ Module.prototype.require = function(id) {
       });
     }
 
+  }
+
+  // The bundle's workers never load this file, so their git and login-shell
+  // spawns hit the missing disclaimer helper. Start them through
+  // cowork/worker_entry.js, which installs the same spawn gate there. The
+  // bundle replaces utilityProcess.fork itself, on top of this one.
+  if (id === 'electron' && REAL_PLATFORM === 'linux' && module.utilityProcess &&
+      !global.__coworkWorkerForkGated) {
+    global.__coworkWorkerForkGated = true;
+    try {
+      const { gateWorkerFork } = require('./cowork/spawn_gate.js');
+      module.utilityProcess.fork = gateWorkerFork(
+        module.utilityProcess.fork, path.join(__dirname, 'cowork', 'worker_entry.js'));
+    } catch (e) {
+      console.warn('[spawn-gate] workers start without it: ' + e.message);
+    }
   }
 
   // On Linux, wrap the electron module in a Proxy to intercept the

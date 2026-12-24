@@ -38,6 +38,36 @@ function realpathSafe(p) {
   }
 }
 
+// True when the file and every directory above it belong to root and nobody
+// else can write to them.
+function onlyRootCanReplace(file) {
+  try {
+    for (let p = file; ; p = path.dirname(p)) {
+      const st = fs.lstatSync(p);
+      if (st.uid !== 0 || (st.mode & 0o022) !== 0) return false;
+      if (p === path.dirname(p)) return true;
+    }
+  } catch (_) {
+    return false;
+  }
+}
+
+// First executable file called `name` on PATH, the way execvp would find it.
+// Relative and empty PATH entries are skipped: they mean "the current
+// directory", which for a worker is whatever folder is being indexed.
+function findOnPath(name, pathEnv) {
+  if (typeof pathEnv !== 'string') return null;
+  for (const dir of pathEnv.split(':')) {
+    if (!path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, name);
+    try {
+      fs.accessSync(candidate, fs.constants.X_OK);
+      if (fs.statSync(candidate).isFile()) return candidate;
+    } catch (_) { /* keep looking */ }
+  }
+  return null;
+}
+
 function createExecCapabilityRegistry({
   homedir = os.userInfo().homedir,
   resolveClaudeBinaryPath = null,
@@ -71,11 +101,13 @@ function createExecCapabilityRegistry({
   // resolve() looks binaries up by realpath, so also index where each declared
   // path leads (openSUSE: /usr/bin/git -> /usr/libexec/git/git). Declared paths
   // keep precedence; a target only maps to the tool whose path points at it.
+  // Only a target that nobody but root can replace counts: the declared name
+  // vouches for it, and nothing else will have looked at it.
   for (var tool in SYSTEM_PATHS) {
-    var declared = SYSTEM_PATHS[tool];
-    for (var di = 0; di < declared.length; di++) {
-      var target = realpathSafe(declared[di]);
-      if (target && !systemPathIndex.has(target)) {
+    var declaredPaths = SYSTEM_PATHS[tool];
+    for (var di = 0; di < declaredPaths.length; di++) {
+      var target = realpathSafe(declaredPaths[di]);
+      if (target && !systemPathIndex.has(target) && onlyRootCanReplace(target)) {
         systemPathIndex.set(target, 'system-' + tool);
       }
     }
@@ -200,6 +232,17 @@ function createExecCapabilityRegistry({
       return { capabilityId: 'user-mcp', cmd: lexical || real, args: args || [] };
     }
 
+    // A server declared by bare name ("npx") was looked up on this process's
+    // PATH; the asar looks on the login shell's PATH first and can land on
+    // another copy (nvm's). That copy is not the one we resolved the
+    // declaration to, so it is not admitted. Run the one that is, never the
+    // caller's path, as resolveDisclaimerCommand does for the Claude CLI.
+    var declared = allowlist().declaredBinary(path.basename(binaryPath));
+    if (declared) {
+      console.warn('[exec-capability] ' + binaryPath + ' is not the declared copy; using ' + declared);
+      return { capabilityId: 'user-mcp', cmd: declared, args: args || [] };
+    }
+
     if (looksUserInstalled(lexical) || looksUserInstalled(real)) {
       console.warn(
         '[exec-capability] BLOCKED (not a declared MCP server): ' + binaryPath +
@@ -260,7 +303,10 @@ function createExecCapabilityRegistry({
     return typeof a === 'string' && /^--?[A-Za-z][A-Za-z0-9_-]*(=[^\0]*)?$/.test(a);
   }
 
-  function resolveDisclaimerCommand(args) {
+  //
+  // `pathEnv` is the PATH the spawn would run with. A bare command name (`rg`,
+  // `git`) is looked up on it first, because resolve() judges files, not names.
+  function resolveDisclaimerCommand(args, { pathEnv } = {}) {
     if (!Array.isArray(args) || args.length === 0) return null;
     // Three argv shapes seen from the bundle:
     //   <cmd> [args...]                       (older builds)
@@ -306,6 +352,9 @@ function createExecCapabilityRegistry({
          path.basename(cmd).toLowerCase() === 'claude')) {
       var claudePath = resolveClaudeCli();
       return claudePath ? { cmd: claudePath, rest: rest } : null;
+    }
+    if (typeof cmd === 'string' && cmd !== '' && cmd.indexOf('/') === -1) {
+      cmd = findOnPath(cmd, pathEnv) || cmd;
     }
     var resolved = resolve(cmd, rest);
     return resolved ? { cmd: resolved.cmd, rest: rest } : null;

@@ -46,6 +46,55 @@ function declaredServer(t, name) {
 }
 
 describe('exec_capability_registry', () => {
+  describe('names the asar looks up on PATH', () => {
+    function fixture(t) {
+      const dir = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), 'exec-cap-path-')));
+      t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+      const tool = (rel) => {
+        const file = path.join(dir, rel);
+        fs.mkdirSync(path.dirname(file), { recursive: true });
+        fs.writeFileSync(file, '#!/bin/sh\n', { mode: 0o755 });
+        return file;
+      };
+      const ours = tool('ours/npx');
+      const nvm = tool('nvm/npx');
+      fs.mkdirSync(path.join(dir, 'config', 'Claude'), { recursive: true });
+      fs.writeFileSync(path.join(dir, 'config', 'Claude', 'claude_desktop_config.json'),
+        JSON.stringify({ mcpServers: { s: { command: 'npx' } } }));
+      const registry = createExecCapabilityRegistry({
+        homedir: dir,
+        resolveClaudeBinaryPath: () => null,
+        env: { PATH: path.join(dir, 'ours'), XDG_CONFIG_HOME: path.join(dir, 'config') },
+      });
+      return { dir, tool, ours, nvm, registry };
+    }
+
+    it('judges the file a bare name leads to', (t) => {
+      const { dir, tool, registry } = fixture(t);
+      tool('stray/tool');
+      const ask = (argv, pathEnv) => registry.resolveDisclaimerCommand(argv, { pathEnv });
+      assert.match(ask(['--', 'git', 'status'], '/usr/bin').cmd, /git$/);
+      assert.strictEqual(ask(['--', 'tool'], path.join(dir, 'stray')), null);
+      assert.strictEqual(ask(['--', 'git'], undefined), null, 'no PATH, no lookup');
+      assert.strictEqual(ask(['--', 'git'], ':.:usr/bin'), null, 'relative entries are skipped');
+    });
+
+    it('leaves the arguments of an unflagged command alone', (t) => {
+      const { registry } = fixture(t);
+      const { rest } = registry.resolveDisclaimerCommand(
+        ['/usr/bin/git', 'diff', '--', 'bash'], { pathEnv: '/usr/bin' });
+      assert.deepStrictEqual(rest, ['diff', '--', 'bash']);
+    });
+
+    // The login shell's PATH puts nvm's npx first. Admitting whatever `npx` the
+    // spawn found would let any PATH choose the binary.
+    it('runs the declared copy, not another copy of the same name', (t) => {
+      const { ours, nvm, registry } = fixture(t);
+      assert.strictEqual(registry.resolve(ours).cmd, ours);
+      assert.strictEqual(registry.resolve(nvm).cmd, ours);
+    });
+  });
+
   describe('realpathSafe', () => {
     it('rejects non-strings', () => {
       assert.strictEqual(realpathSafe(null), null);
@@ -124,24 +173,37 @@ describe('exec_capability_registry', () => {
       // openSUSE ships /usr/bin/git as a symlink to /usr/libexec/git/git.
       // resolve() looks binaries up by their realpath, so the index of
       // declared system paths must also know where those paths lead, or git
-      // is blocked on such distros. fs.realpathSync is replaced to model that
-      // layout on any host.
-      it('resolves a declared system path that is a symlink elsewhere', (t) => {
-        const realpathSync = fs.realpathSync;
-        t.after(() => { fs.realpathSync = realpathSync; });
-        fs.realpathSync = (p, ...rest) => (p === '/usr/bin/git'
-          ? '/usr/libexec/git/git'
-          : p === '/usr/libexec/git/git' ? p : realpathSync(p, ...rest));
-
-        const reg = createExecCapabilityRegistry({
+      // is blocked on such distros. fs is replaced to model that layout, and
+      // who owns the target, on any host.
+      function resolveSymlinkedGit(t, target, owner) {
+        const { realpathSync, lstatSync } = fs;
+        t.after(() => { Object.assign(fs, { realpathSync, lstatSync }); });
+        fs.realpathSync = (p, ...rest) => (
+          p === '/usr/bin/git' || p === target ? target : realpathSync(p, ...rest));
+        fs.lstatSync = (p, ...rest) => (
+          target.startsWith(p) ? { uid: 0, mode: 0o755, ...owner[p] } : lstatSync(p, ...rest));
+        return createExecCapabilityRegistry({
           homedir: os.homedir(),
           resolveClaudeBinaryPath: () => null,
-        });
-        const result = reg.resolve('/usr/bin/git', ['status']);
+        }).resolve('/usr/bin/git', ['status']);
+      }
+
+      it('resolves a declared system path that is a symlink elsewhere', (t) => {
+        const result = resolveSymlinkedGit(t, '/usr/libexec/git/git', {});
         assert.ok(result, 'a symlinked /usr/bin/git must not be blocked');
         assert.strictEqual(result.capabilityId, 'system-git');
         assert.strictEqual(result.cmd, '/usr/libexec/git/git');
       });
+
+      for (const [what, owner] of [
+        ['the target belongs to a user', { '/opt/git/git': { uid: 1000 } }],
+        ['others can write to the target', { '/opt/git/git': { mode: 0o775 } }],
+        ['a directory above it belongs to a user', { '/opt/git': { uid: 1000 } }],
+      ]) {
+        it('does not follow a declared system path when ' + what, (t) => {
+          assert.strictEqual(resolveSymlinkedGit(t, '/opt/git/git', owner), null);
+        });
+      }
 
       it('rejects null/undefined/empty', () => {
         assert.strictEqual(registry.resolve(null, []), null);
