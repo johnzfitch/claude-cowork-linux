@@ -64,13 +64,14 @@
 #
 # RETURN CONTRACT
 # ---------------
-# The syntax check is the ONLY thing that can make any of these return non-zero,
-# and only when the caller opts in with PATCH_INDEX_STRICT_SYNTAX=1. Everything
-# else returns 0 unconditionally -- in particular a pass that matches nothing is
-# not an error. PKGBUILD's build() runs under makepkg's `set -e`, so a function
-# whose last command is a failing test (the `[ -n "$matched" ] && echo` shape
-# launch.sh used) would abort the package build the first time a pass
-# legitimately found nothing.
+# A syntax check is the ONLY thing that can make any of these return non-zero
+# (patch_index_verify_syntax, or a pass in patch_index_apply_all that dropped a
+# rewrite because it failed node --check), and only when the caller opts in
+# with PATCH_INDEX_STRICT_SYNTAX=1. Everything else returns 0 unconditionally
+# -- in particular a pass that matches nothing is not an error. PKGBUILD's
+# build() runs under makepkg's `set -e`, so a function whose last command is
+# a failing test (the `[ -n "$matched" ] && echo` shape launch.sh used) would
+# abort the package build the first time a pass legitimately found nothing.
 #
 # ADDING A PASS
 # -------------
@@ -224,6 +225,215 @@ patch_index_apply_all() {
   # path the asar chose (claude-code-vm/<ver>/claude, a macOS .app path). Taking
   # the identity branch hands the SDK the asar's path unchanged and regresses
   # #132. See resolveDisclaimerCommand in stubs/cowork/exec_capability_registry.js.
+  #
+  # 2.x asars made that wrap UNCONDITIONAL: the darwin test is gone, and every
+  # spawn is routed through <dirname(process.resourcesPath)>/Helpers/disclaimer.
+  # The main process is fine -- frame-fix-wrapper.js spoofs platform, redefines
+  # resourcesPath and intercepts that path -- but the utility/worker processes
+  # (shell-path-worker, file-index-worker, heavy-work-worker) never load the
+  # wrapper. They see the real resourcesPath (electron/dist/resources), so every
+  # git/shell spawn there dies with
+  #   Failed to spawn .../electron/dist/Helpers/disclaimer: spawn ... ENOENT
+  #
+  # The pass below does NOT remove the wrap. It restores the 1.x darwin-only
+  # gate on the path accessor the callers already consult:
+  #   function BUILDER(){{let e=..dirname(process.resourcesPath);return ..join(e,"Helpers","disclaimer")}}
+  #   function ACC(){return BUILDER()}
+  #   -> function ACC(){return process.platform==="darwin"?BUILDER():null}
+  # In the main process platform is spoofed to darwin, so the wrap and our
+  # interception behave exactly as before (#132 stays fixed). In a worker the
+  # real `linux` yields null, and every caller already treats a falsy accessor
+  # as "no wrapper" (`if(!n)return{cmd:e.cmd,args:e.args,...}`, `t?{...}:e`),
+  # so the bundle takes its own direct-spawn branch.
+  #
+  # Two steps per file, because 19.x moved the accessor away from the builder
+  # (2.x-5.x had `..."disclaimer")}}function ACC(){return BUILDER()}` adjacent):
+  # find the builder by its `"Helpers","disclaimer")}` tail and capture its
+  # name, then rewrite `function ACC(){return BUILDER()}` wherever it sits in
+  # the same file. Builder names are minified to one or two letters and other
+  # functions in the same file reuse them in nested scopes (19.x's
+  # fileIndexWorker builder is `m`), so `function ACC(){return BUILDER()}` on
+  # its own can name a shadowing local. A candidate counts only if ACC is also
+  # consumed in the wrap shape, which every real accessor has (14 of 14 across
+  # 2.9939.2, 5.1231.2 and 19.39161.7):
+  #   =ACC()){if(!            (the default-parameter wrap)
+  #   =ACC();return X?{cmd:   (the --ports-only / --exec wrap)
+  # A file with MORE than one such candidate is left alone with a WARNING
+  # rather than guessed at. The builder itself is never touched.
+  #
+  # 19.x also installs, in index.pre.js and every worker, a hook over
+  # ChildProcess.prototype.spawn and the spawn_sync binding that reroutes a
+  # shebang-script or Mach-O target to `<helper> --ports-only -- <cmd> ...`
+  # when isProgram(helper) (X_OK and a regular file). The hook is configured
+  # with `{helper:BUILDER(),bundle:...}`. The hook sits BELOW frame-fix-
+  # wrapper's child_process.spawn interception, which therefore never sees the
+  # rerouted argv. In the MAIN process the helper is either the wrapper's
+  # executable fail-closed stub (exit 127; install.sh / npm-Electron layout)
+  # or the packaged Helpers/disclaimer (AUR layout, which the wrapper keeps),
+  # and that script refuses anything but the Claude CLI. Either way every
+  # main-process spawn of a script (npx, `#!/usr/bin/env node` CLIs, shell
+  # wrappers) would exit 127. Workers see Electron's own resourcesPath, where
+  # no helper exists, so their hooks are inert today; they are nulled too so
+  # that stays true wherever a helper does appear there. The platform spoof
+  # makes a darwin gate useless in main, so every hook's helper is set to null
+  # outright:
+  #   {helper:BUILDER(),bundle: -> {helper:null,bundle:
+  # isProgram(null) throws inside its own try, returns false, and the hook
+  # never reroutes. This does not touch the f(t) wrap the NOTE above protects.
+  # A file that carries the builder and the process.binding("spawn_sync") hook
+  # but no recognisable hook config warns (PATCH_INDEX_WARN_ON_MISS): the
+  # accessor rewrite alone would otherwise report success while the hook keeps
+  # rerouting.
+  #
+  # Not a patch_index call: the workers live in <build_dir>/<name>/*.js,
+  # outside INDEX_TARGETS, so targets are discovered over the whole tree. Each
+  # rewritten file is node --checked in a temp dir OUTSIDE the build tree
+  # (a killed run must not leave a stray .js to be packed) BEFORE it replaces
+  # the original; a failing rewrite is dropped with a WARNING and the file is
+  # left as it was, and under PATCH_INDEX_STRICT_SYNTAX=1 the whole function
+  # then returns 1, like patch_index_verify_syntax. A file that cannot be read
+  # or written is skipped with a WARNING; the others are still patched. Self-
+  # disarming: rewritten sites no longer match, so re-runs write nothing (and
+  # do not bump mtime, which would force a repack on every launch) and print
+  # nothing.
+  local DISCLAIMER_BUILDER_NEEDLE='["`]Helpers["`],["`]disclaimer["`]\)\}'
+  local _syntax_bad=""
+  local -a _wrap_files=()
+  mapfile -t _wrap_files < <(find "$build_dir" -type f -name '*.js' -exec grep -lE "$DISCLAIMER_BUILDER_NEEDLE" {} + 2>/dev/null | sort)
+  if [ "${#_wrap_files[@]}" -gt 0 ] && ! command -v node >/dev/null 2>&1; then
+    # Gated on the pass's own output, so an already-patched tree does not
+    # warn on every launch.
+    if ! grep -qE '\{helper:null,bundle:|return process\.platform===["`]darwin["`]\?[A-Za-z0-9_$]+\(\):null\}' "${_wrap_files[@]}" 2>/dev/null; then
+      echo "WARNING: node not found -- disclaimer pass skipped; worker processes will fail to spawn git/shell, and on 19.x+ the main-process spawn hook stays active (script spawns such as npx exit 127)" >&2
+    fi
+  elif [ "${#_wrap_files[@]}" -gt 0 ]; then
+    node -e '
+      const fs = require("fs"), os = require("os"), path = require("path"), cp = require("child_process");
+      const [buildDir, warnOnMiss, ...files] = process.argv.slice(1);
+      const ID = "[A-Za-z0-9_$]+";
+      const BUILDER = new RegExp("function (" + ID + ")\\(\\)\\{\\{?[^{}]*([\"`])Helpers\\2,([\"`])disclaimer\\3\\)\\}", "g");
+      const SPAWN_SYNC = /process\.binding\(["`]spawn_sync["`]\)/;
+      const escId = s => s.replace(/\$/g, "\\$");
+      let accTotal = 0, accDone = 0, hookTotal = 0, fileTotal = 0, syntaxBad = 0;
+      let tmpDir = null;
+      const checkFile = () => {
+        if (!tmpDir) tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "cowork-disclaimer-"));
+        return path.join(tmpDir, "check.js");
+      };
+      try {
+        for (const file of files) {
+          const rel = path.relative(buildDir, file);
+          try {
+            const src = fs.readFileSync(file, "utf8");
+            const builders = [...new Set([...src.matchAll(BUILDER)].map(m => m[1]))];
+            let next = src, acc = 0, hook = 0;
+            for (const b of builders) {
+              const accRe = new RegExp("(?<![A-Za-z0-9_$.])function (" + ID + ")\\(\\)\\{return " + escId(b) + "\\(\\)\\}", "g");
+              const doneRe = new RegExp("function " + ID + "\\(\\)\\{return process\\.platform===([\"`])darwin\\1\\?" + escId(b) + "\\(\\):null\\}", "g");
+              const hookRe = new RegExp("\\{helper:" + escId(b) + "\\(\\),bundle:", "g");
+              // Only names consumed in the wrap shape are accessors; see above.
+              const consumed = name => new RegExp("=" + escId(name) + "\\(\\)(?:\\)\\{if\\(!|;return " + ID + "\\?\\{cmd:)").test(next);
+              const cands = [...next.matchAll(accRe)].filter(m => consumed(m[1]));
+              accDone += (next.match(doneRe) || []).length;
+              if (cands.length > 1) {
+                console.error("WARNING: " + file + ": " + cands.length + " candidate accessors of disclaimer builder " + b + "() -- ambiguous, left unpatched: " + cands.map(m => m[0]).join(" "));
+              } else if (cands.length === 1) {
+                const m = cands[0];
+                next = next.slice(0, m.index) + "function " + m[1] + "(){return process.platform===\"darwin\"?" + b + "():null}" + next.slice(m.index + m[0].length);
+                acc++;
+              }
+              const hooks = (next.match(hookRe) || []).length;
+              if (hooks > 0) { next = next.replace(hookRe, "{helper:null,bundle:"); hook += hooks; }
+            }
+            if (SPAWN_SYNC.test(next) && !next.includes("{helper:null,bundle:") && warnOnMiss !== "0") {
+              console.error("WARNING: " + file + ": disclaimer builder and spawn_sync hook present but no {helper:BUILDER(),bundle: config matched -- the 19.x spawn hook may still reroute script spawns");
+            }
+            if (next === src) continue;
+            const tmp = checkFile();
+            fs.writeFileSync(tmp, next);
+            const chk = cp.spawnSync(process.execPath, ["--check", tmp], { stdio: "ignore" });
+            if (chk.status !== 0) {
+              console.error("WARNING: " + file + " fails node --check after the disclaimer wrap patch -- left unchanged");
+              syntaxBad++;
+              continue;
+            }
+            fs.writeFileSync(file, next);
+            console.log(acc > 0 ? "Patching disclaimer wrap to darwin-only (" + rel + ")..."
+                                : "Patching disclaimer spawn hook off (" + rel + ")...");
+            console.log("  " + acc + " accessor(s) gated on darwin, " + hook + " spawn hook helper(s) nulled");
+            accTotal += acc; hookTotal += hook; fileTotal++;
+          } catch (err) {
+            console.error("WARNING: " + file + ": disclaimer pass skipped this file (" + (err && err.code || err) + ")");
+          }
+        }
+      } finally {
+        if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+      }
+      if (fileTotal > 0) {
+        console.log("  disclaimer pass: " + fileTotal + " file(s) rewritten, " + accTotal + " accessor(s), " + hookTotal + " spawn hook(s)");
+      }
+      if (accTotal === 0 && accDone === 0 && warnOnMiss !== "0") {
+        console.error("WARNING: disclaimer wrap accessor not found in any " + buildDir + "/**/*.js -- on a 2.x+ asar the worker processes will fail to spawn git/shell");
+      }
+      if (syntaxBad > 0) process.exitCode = 3;
+    ' "$build_dir" "$PATCH_INDEX_WARN_ON_MISS" "${_wrap_files[@]}" || _syntax_bad=1
+  elif [ "$PATCH_INDEX_WARN_ON_MISS" != "0" ]; then
+    echo "WARNING: disclaimer wrap accessor not found in any $build_dir/**/*.js -- on a 2.x+ asar the worker processes will fail to spawn git/shell" >&2
+  fi
+
+  # claude-ui:// internal windows vs the main-process IPC validators (19.x+).
+  # Internal windows (title bar, about, find-in-page, quick, buddy, config
+  # template, local-exec consent) load claude-ui://bundle/... -- a registered
+  # standard+secure scheme with a real origin, and no file:// path is left.
+  # Their preloads accept that origin unconditionally, but two main-process
+  # validators (DesktopIntl's, and LocalExecConsent's `choose`) accept it only
+  # when app.isPackaged===!0 and instead accept ANY top-level localhost page
+  # when isPackaged===!1 (the bundle's dev mode). This launcher runs the asar
+  # unpackaged, so the real internal windows are refused -- the consent prompt
+  # times out and the MCP connection it guards ends refused -- while a
+  # localhost page would pass. Restore the packaged semantics at those sites:
+  #   ORIGIN==="claude-ui://bundle"&&X.app.isPackaged===!0  -> ORIGIN==="claude-ui://bundle"
+  #   X.hostname==="localhost"&&Y.app.isPackaged===!1       -> !1
+  # (X may be a dotted member chain, a.b.hostname.) The surrounding
+  # parent===null and opaque-origin checks are untouched. Only these two
+  # validators change; other unpackaged-mode leniencies in the bundle are left
+  # alone. Do NOT spoof isPackaged instead: ~100 references branch on it
+  # (updater, env scrub, helper and resource paths). Not a patch_index call:
+  # the two substitutions must land together, and the file gets a marker so a
+  # later run can tell "already patched" from "shape changed" (the scheme
+  # literal survives the rewrite). Index chunks only, quote-agnostic, node
+  # --checked (a failing rewrite is restored from a backup kept OUTSIDE the
+  # build tree, and fails the function under PATCH_INDEX_STRICT_SYNTAX=1),
+  # self-disarming.
+  local CLAUDE_UI_NEEDLE='["`]claude-ui://bundle["`]&&[A-Za-z0-9_$]+\.app\.isPackaged===!0'
+  local _cu_file _cu_bak _cu_matched=""
+  while IFS= read -r _cu_file; do
+    [ -n "$_cu_file" ] || continue
+    _cu_matched=1
+    echo "Patching claude-ui:// origin validators to packaged semantics (${_cu_file#"$build_dir"/})..."
+    if ! _cu_bak="$(mktemp "${TMPDIR:-/tmp}/cowork-cu-bak.XXXXXX")" || ! cp -p "$_cu_file" "$_cu_bak"; then
+      echo "WARNING: $_cu_file: could not back it up -- claude-ui origin patch skipped" >&2
+      [ -n "$_cu_bak" ] && rm -f "$_cu_bak"
+      continue
+    fi
+    sed -E -i \
+      -e 's/(["`]claude-ui:\/\/bundle["`])&&[A-Za-z0-9_$]+\.app\.isPackaged===!0/\1/g' \
+      -e 's/[A-Za-z0-9_$.]+\.hostname===["`]localhost["`]&&[A-Za-z0-9_$]+\.app\.isPackaged===!1/!1/g' \
+      "$_cu_file"
+    printf '\n/*cowork-claude-ui-origin-patched*/\n' >> "$_cu_file"
+    if command -v node >/dev/null 2>&1 && ! node --check "$_cu_file" 2>/dev/null; then
+      echo "WARNING: $_cu_file fails node --check after the claude-ui origin patch -- restored" >&2
+      cp -p "$_cu_bak" "$_cu_file"
+      _syntax_bad=1
+    fi
+    rm -f "$_cu_bak"
+  done < <(find "$build_dir" -maxdepth 1 -type f -name 'index*.js' -exec grep -lE "$CLAUDE_UI_NEEDLE" {} + 2>/dev/null | sort)
+  # Only a tree that uses the scheme can miss it.
+  if [ -z "$_cu_matched" ] && [ "$PATCH_INDEX_WARN_ON_MISS" != "0" ] &&
+     find "$build_dir" -maxdepth 1 -type f -name 'index*.js' -exec grep -lF 'claude-ui://bundle' {} + 2>/dev/null | grep -q . &&
+     ! find "$build_dir" -maxdepth 1 -type f -name 'index*.js' -exec grep -lF 'cowork-claude-ui-origin-patched' {} + 2>/dev/null | grep -q .; then
+    echo "WARNING: claude-ui:// isPackaged validator not found in any $build_dir/index*.js -- internal windows may be refused by DesktopIntl/LocalExecConsent" >&2
+  fi
 
   # Fix macOS Handoff API: invalidateCurrentActivity() and setUserActivity() are
   # macOS-only Electron APIs that crash on Linux. Replace with safe no-op fallbacks.
@@ -350,5 +560,11 @@ patch_index_apply_all() {
   fi
 
   patch_index_verify_syntax || return 1
+  # The disclaimer and claude-ui passes check their own rewrites (they reach
+  # files outside INDEX_TARGETS, and drop a rewrite that does not parse); in
+  # strict mode a dropped rewrite fails the build like any other syntax error.
+  if [ -n "$_syntax_bad" ] && [ "${PATCH_INDEX_STRICT_SYNTAX:-0}" = "1" ]; then
+    return 1
+  fi
   return 0
 }
