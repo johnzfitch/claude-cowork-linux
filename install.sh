@@ -115,7 +115,14 @@ pkg_for_cmd() {
     case "$mgr:$cmd" in
         apt:7z) echo "p7zip-full" ;;
         pacman:7z|dnf:7z|nix:7z) echo "p7zip" ;;
-        zypper:7z) echo "7zip" ;;
+        zypper:7z)
+            # Tumbleweed/Slowroll ship "7zip"; Leap only has "p7zip"
+            if zypper --non-interactive search -x 7zip >/dev/null 2>&1; then
+                echo "7zip"
+            else
+                echo "p7zip"
+            fi
+            ;;
         *:bwrap) echo "bubblewrap" ;;
         zypper:node) echo "nodejs-default" ;;
         *:node) echo "nodejs" ;;
@@ -321,6 +328,13 @@ install_dependencies() {
     local node_version
     node_version=$(node --version | sed 's/v//' | cut -d. -f1)
     if [[ "$node_version" -lt 18 ]]; then
+        if [[ "$(detect_pkg_manager)" == "zypper" ]]; then
+            log_error "Node.js 18+ required, found v$node_version"
+            log_info "On openSUSE Leap, add the NodeJS community repository:"
+            log_info "  sudo zypper ar https://download.opensuse.org/repositories/devel:/languages:/nodejs/openSUSE_Leap_\$(. /etc/os-release && echo \$VERSION_ID)/ nodejs-community"
+            log_info "  sudo zypper refresh && sudo zypper install nodejs20 npm20"
+            die "Then re-run this installer."
+        fi
         die "Node.js 18+ required, found v$node_version"
     fi
     log_success "Node.js version OK (v$node_version)"
@@ -1721,6 +1735,22 @@ doctor() {
         ok=$((ok + 1))
     else
         log_warn "Python 3: not found (needed for enable-cowork.py patch)"
+        warn=$((warn + 1))
+    fi
+
+    # --- Optional: notify-send ---
+    if command_exists notify-send; then
+        log_success "notify-send: $(command -v notify-send)"
+        ok=$((ok + 1))
+    else
+        log_warn "notify-send: not found (desktop notifications won't work)"
+        log_info "  Install: sudo $(detect_pkg_manager) install $(
+            case "$(detect_pkg_manager)" in
+                apt) echo "libnotify-bin" ;;
+                zypper) echo "libnotify-tools" ;;
+                *) echo "libnotify" ;;
+            esac
+        )"
         warn=$((warn + 1))
     fi
 
