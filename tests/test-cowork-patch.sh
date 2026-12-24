@@ -333,6 +333,71 @@ else
   else
     fail "patch_index returns non-zero on no match (would abort makepkg build)"
   fi
+
+  # launch.sh runs all of this on every start. With one grep and one node per
+  # chunk, the ~1000 chunks of 19.x delayed every launch by 40 s, so pin the
+  # number of processes: it must not grow with the number of chunks.
+  MANY="$TMP/many build"   # the space is deliberate
+  COUNTBIN="$TMP/countbin"
+  mkdir -p "$MANY" "$COUNTBIN"
+  echo '"use strict";' > "$MANY/index.js"
+  for _i in $(seq 1 40); do
+    printf 'exports.n=%s;\n' "$_i" > "$MANY/index.chunk-$_i.js"
+  done
+  write_patch_fixture "$MANY/index.chunk-7.js"
+  write_patch_fixture "$MANY/index.chunk-8.js"
+  for _t in grep node; do
+    printf '#!/bin/sh\necho "%s $1" >> "$COUNT_LOG"\nexec "%s" "$@"\n' \
+      "$_t" "$(type -P "$_t" || echo false)" > "$COUNTBIN/$_t"
+    chmod +x "$COUNTBIN/$_t"
+  done
+  many_run() {  # -> $MANY_ERR (stderr), $MANY_LOG (one line per grep/node)
+    MANY_LOG="$TMP/many.log"; : > "$MANY_LOG"
+    MANY_ERR="$( ( export COUNT_LOG="$MANY_LOG" PATH="$COUNTBIN:$PATH"; source "$SHARED"; \
+      PATCH_INDEX_WARN_ON_MISS=0; patch_index_apply_all "$MANY" ) 2>&1 >/dev/null )"
+  }
+  if [[ "$HAVE_NODE" -eq 0 ]]; then
+    skip "process count and quick parse (node not installed)"
+  else
+    many_run
+    _greps="$(grep -c '^grep' "$MANY_LOG" || true)"
+    if [[ "$_greps" -gt 0 && "$_greps" -lt 40 ]]; then
+      pass "passes do not start a grep per chunk ($_greps for 41 files)"
+    else
+      fail "passes started $_greps greps for 41 files"
+    fi
+    if [[ "$(grep -c '^node' "$MANY_LOG")" -eq 1 && -z "$MANY_ERR" ]]; then
+      pass "41 valid chunks take one node process and no warning"
+    else
+      fail "41 valid chunks: $(grep -c '^node' "$MANY_LOG") node processes, stderr: $MANY_ERR"
+    fi
+    for _i in 7 8; do
+      assert_grep "$MANY/index.chunk-$_i.js" 'this\.options\.effort==="xhigh"\?"max"' \
+                  "every matching chunk is patched (chunk $_i)"
+    done
+
+    # A broken chunk is still named, and only that one gets its own node --check.
+    printf 'function f({ // unbalanced\n' > "$MANY/index.chunk-23.js"
+    many_run
+    if [[ "$(grep -c '^node --check' "$MANY_LOG")" -eq 1 \
+          && "$MANY_ERR" == *"index.chunk-23.js fails node --check"* \
+          && "$MANY_ERR" == *"WARNING: 1 patched chunk(s) failed"* ]]; then
+      pass "a broken chunk among 41 is named, and is the only one re-checked"
+    else
+      fail "broken chunk among 41: $(grep -c '^node --check' "$MANY_LOG") re-checks, stderr: $MANY_ERR"
+    fi
+
+    # If the quick parse cannot run, nothing may pass unchecked.
+    printf '#!/bin/sh\n[ "$1" = -e ] && exit 1\necho "node $1" >> "$COUNT_LOG"\nexec "%s" "$@"\n' \
+      "$(type -P node)" > "$COUNTBIN/node"
+    many_run
+    if [[ "$(grep -c '^node --check' "$MANY_LOG")" -eq 41 \
+          && "$MANY_ERR" == *"index.chunk-23.js fails node --check"* ]]; then
+      pass "without the quick parse every chunk gets node --check"
+    else
+      fail "without the quick parse: $(grep -c '^node --check' "$MANY_LOG") of 41 checked, stderr: $MANY_ERR"
+    fi
+  fi
 fi
 
 # ---------------------------------------------------------------------------
