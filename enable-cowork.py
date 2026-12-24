@@ -316,8 +316,10 @@ AUTOMOUNT_DARWIN_LEAK_MARKER = '/*cowork-automount-patched*/'
 # `CLe=process.platform==="darwin"?536870912:SLe` -- the bundle ORs this into
 # fs.open flags. Under the darwin spoof it picks macOS O_NOFOLLOW_ANY
 # (0x20000000), a bit Linux ignores, so the open follows symlinks. The captured
-# fallback is the Linux O_NOFOLLOW operand. Names are minified and rotate.
-NOFOLLOW_ANY_RE = re.compile(r'([\w$]+)=process\.platform===(["`])darwin\2\?536870912:([\w$]+)')
+# fallback is the Linux O_NOFOLLOW operand. Names are minified and rotate. The
+# pattern starts at the `=`: a leading [\w$]+ is quadratic on the long word runs
+# (embedded base64) these chunks carry.
+NOFOLLOW_ANY_RE = re.compile(r'=process\.platform===(["`])darwin\1\?536870912:([\w$]+)')
 NOFOLLOW_ANY_MARKER = '/*cowork-nofollow-patched*/'
 
 
@@ -378,12 +380,12 @@ def patch_nofollow_any(filepath):
         content = f.read()
 
     if NOFOLLOW_ANY_MARKER in content:
-        print(f"  No-follow open flag: already patched")
+        print("  No-follow open flag: already patched")
         return True
 
-    new_content, count = NOFOLLOW_ANY_RE.subn(r'\1=\3', content)
+    new_content, count = NOFOLLOW_ANY_RE.subn(r'=\2', content)
     if count == 0:
-        print(f"  No-follow open flag: no matching site found")
+        print("  No-follow open flag: no matching site found")
         return True
 
     new_content += NOFOLLOW_ANY_MARKER
