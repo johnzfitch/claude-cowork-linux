@@ -1,7 +1,7 @@
 # OAuth Compliance & Token Handling — Addendum
 
-> **Applicable to**: Claude Cowork for Linux (unofficial compatibility layer), v5.3.0
-> **Last updated**: 2026-10-10
+> **Applicable to**: Claude Cowork for Linux (unofficial compatibility layer), v5.4.0
+> **Last updated**: 2026-12-24
 > **Goal**: Full OAuth handling stays in unmodified Anthropic applications (Claude Desktop + Claude Code)
 
 ---

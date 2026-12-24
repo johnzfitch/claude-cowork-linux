@@ -129,7 +129,7 @@ steps, and the old `launch-devtools.sh` drifted from them (#170).
 ### Running Tests
 
 ```bash
-# Node suites (599 cases across 36 files)
+# Node suites (869 cases across 50 files)
 npm test        # = node --test tests/node/current-path/*.test.cjs
 
 # Single module
