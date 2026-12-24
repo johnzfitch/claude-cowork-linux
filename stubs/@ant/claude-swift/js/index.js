@@ -244,6 +244,7 @@ function resolveClaudeBinaryPath() {
     path.join(home, '.npm-global/bin/claude'),
     '/usr/local/bin/claude',
     '/usr/bin/claude',
+    '/snap/bin/claude',
     // Linuxbrew
     '/home/linuxbrew/.linuxbrew/bin/claude',
     path.join(home, '.linuxbrew/bin/claude'),
@@ -260,8 +261,16 @@ function resolveClaudeBinaryPath() {
     } catch (_) { /* skip */ }
   }
 
-  // Last resort: let PATH resolve it
-  trace('No Claude binary found at known paths, falling back to PATH lookup');
+  // Fall back to PATH lookup (covers nvm, volta and other version managers)
+  try {
+    const resolved = execFileSync('which', ['claude'], { encoding: 'utf8', timeout: 3000 }).trim();
+    if (resolved) {
+      trace('Resolved Claude binary (PATH): ' + resolved);
+      return resolved;
+    }
+  } catch (_) { /* not in PATH */ }
+
+  trace('No Claude binary found at known paths or in PATH');
   return 'claude';
 }
 
