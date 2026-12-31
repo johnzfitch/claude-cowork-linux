@@ -45,6 +45,8 @@ cowork-logs.txt
 data/
 target/
 local-*
+.installed-asar-version
+.bundled-electron-version
 
 # --- Agent and investigation files ---
 # CONTRIBUTING.md: no agent instruction files in the repo.

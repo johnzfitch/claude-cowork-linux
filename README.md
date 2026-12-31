@@ -80,7 +80,7 @@ Run `claude-desktop --doctor` after installing to check your environment.
 
 - **Linux x86_64**
 - **Node.js 22.12+** and npm. Ubuntu 24.04 and Debian 12 package Node 18, which cannot run the current `asar` or download Electron. An older Node (18+) is enough if working copies of both are already installed.
-- **Electron** (system package or npm global)
+- **Electron** (system package or npm global), at least the major version Claude Desktop itself ships with. `--doctor` compares the two; `npm install -g electron@<major>` helps where the distro package lags.
 - **asar** (`npm install -g @electron/asar`)
 - **7-Zip** (`p7zip`, or `7zip` on openSUSE) to unpack the macOS archive
 - **Python 3** &mdash; `enable-cowork.py` applies the Cowork platform-gate patch at install and update time

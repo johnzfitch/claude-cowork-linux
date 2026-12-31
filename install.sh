@@ -2,7 +2,7 @@
 #
 # Claude Desktop for Linux - Installer
 #
-# Usage: ./install.sh [--force] [path/to/Claude.dmg|zip]
+# Usage: ./install.sh [--force] [path/to/Claude.dmg|zip]   (--help for all options)
 #        curl -fsSL https://raw.githubusercontent.com/johnzfitch/claude-cowork-linux/master/install.sh | bash
 #
 # This script:
@@ -387,6 +387,56 @@ ensure_npm_tools_run() {
             || die "Could not download the Electron binary.${hint:- See the error above, then retry with: node $electron_dir/install.js}"
         log_success "Electron binary downloaded"
     fi
+}
+
+# The Electron version Anthropic ships with this build, read from the archive's
+# own framework. Recorded at extraction, since the framework itself is not kept.
+record_bundled_electron() {
+    local claude_app="$1"
+    local plist="$claude_app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources/Info.plist"
+    local record="$INSTALL_DIR/.bundled-electron-version" version=""
+    if [[ -f "$plist" ]]; then
+        version="$(tr -d '\n' < "$plist" \
+            | sed -nE 's|.*<key>CFBundleVersion</key>[[:space:]]*<string>([0-9][0-9.]*)</string>.*|\1|p')" || version=""
+    fi
+    # Never leave the previous build's answer behind.
+    if [[ -n "$version" ]]; then
+        printf '%s\n' "$version" > "$record"
+    else
+        rm -f "$record"
+    fi
+}
+
+# Compare the Electron that will run the app with the one the build was made
+# for. install_dependencies only checks that an electron exists, so an old one
+# passes and the app then opens blank windows (19.x+ on Electron < 45, see
+# COMPAT.md). Majors only: minor drift between distro and bundle is normal.
+# Prints "<status> <installed> <bundled>", or nothing when either is unknown.
+electron_version_state() {
+    local bundled installed
+    bundled="$(head -n1 "$INSTALL_DIR/.bundled-electron-version" 2>/dev/null | tr -d '[:space:]')" || return 0
+    [[ -n "$bundled" ]] || return 0
+    command_exists electron || return 0
+    # Without its binary, the npm wrapper would start a download here.
+    local npm_dir
+    npm_dir="$(npm_electron_dir)"
+    [[ -z "$npm_dir" || -x "$npm_dir/dist/electron" ]] || return 0
+    installed="$(electron --version 2>/dev/null | sed -nE 's/^v([0-9][0-9.]*).*/\1/p' | head -n1)" || return 0
+    [[ -n "$installed" ]] || return 0
+    if (( ${installed%%.*} < ${bundled%%.*} )); then
+        echo "older $installed $bundled"
+    else
+        echo "ok $installed $bundled"
+    fi
+}
+
+warn_if_electron_older() {
+    local state installed bundled
+    read -r state installed bundled <<< "$(electron_version_state)" || true
+    [[ "$state" == older ]] || return 0
+    log_warn "Electron $installed is older than the $bundled this Claude Desktop build ships with."
+    log_warn "Windows may open blank or features may fail. Upgrade your system package, or run:"
+    log_warn "  npm install -g electron@${bundled%%.*}"
 }
 
 install_electron_runtime_libs() {
@@ -814,6 +864,8 @@ extract_archive() {
         rm -rf "$OLD_TREE_DIR"
         OLD_TREE_DIR=""
     fi
+
+    record_bundled_electron "$claude_app"
 
     log_success "Extracted app to linux-app-extracted/"
 }
@@ -1572,6 +1624,17 @@ doctor() {
         fail=$((fail + 1))
     fi
 
+    # --- Electron version vs the one this build ships with ---
+    local el_state el_installed el_bundled
+    read -r el_state el_installed el_bundled <<< "$(electron_version_state)" || true
+    if [[ "$el_state" == ok ]]; then
+        log_success "Electron version: $el_installed (build ships with $el_bundled)"
+        ok=$((ok + 1))
+    elif [[ "$el_state" == older ]]; then
+        warn_if_electron_older
+        warn=$((warn + 1))
+    fi
+
     # --- Electron shared libraries ---
     # npm's electron dist links NSS/NSPR/ALSA that minimal installs lack
     # (issue #136). Skipped when there is no npm dist binary (e.g. Nix,
@@ -1818,11 +1881,29 @@ doctor() {
 # Main
 # ============================================================
 
+usage() {
+    cat << 'USAGE'
+Usage: ./install.sh [options] [path/to/Claude.dmg|zip]
+
+  --update          Re-fetch Claude Desktop and re-apply stubs and patches
+  --force, --yes    Skip the download confirmation prompt
+  --doctor          Run preflight diagnostics and exit
+  --wsl-xdg-open    Install the WSL2 OAuth/xdg-open wrapper and exit
+  -h, --help        Show this help and exit
+
+Environment: CLAUDE_ARCHIVE, CLAUDE_INSTALL_DIR, CLAUDE_REPO_URL, CLAUDE_REPO_REF
+USAGE
+}
+
 main() {
     local archive_arg=""
     local update_only=0
     for arg in "$@"; do
         case "$arg" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
             --doctor)
                 doctor
                 exit $?
@@ -1841,6 +1922,11 @@ main() {
                 INSTALL_WSL_XDG_OPEN=1
                 setup_wsl_support
                 exit $?
+                ;;
+            -*)
+                # Otherwise a mistyped flag is taken for the archive path, and
+                # is only refused after dependencies and the repo were updated.
+                die "Unknown option: $arg (see --help)"
                 ;;
             *)
                 if [[ -n "$archive_arg" ]]; then
@@ -1895,6 +1981,7 @@ main() {
         # install that is re-run from scratch.
         create_launcher
         echo ""
+        warn_if_electron_older
         log_info "Update complete. Restart claude-desktop to pick up the new asar."
         exit 0
     fi

@@ -132,6 +132,33 @@ section "Upgrade wipes the previous bundle's chunks"
     && pass "no staging/old orphans left beside the live tree" \
     || fail "staging/old orphans left beside the live tree"
 
+section "The build's own Electron version is recorded"
+RECORD="$INSTALL_DIR/.bundled-electron-version"
+PLIST_DIR="$TMP/archive-v2/Claude.app/Contents/Frameworks/Electron Framework.framework/Versions/A/Resources"
+mkdir -p "$PLIST_DIR"
+cat > "$PLIST_DIR/Info.plist" <<'EOF'
+<plist version="1.0">
+<dict>
+    <key>CFBundleName</key>
+    <string>Electron Framework</string>
+    <key>CFBundleVersion</key>
+    <string>45.8.2</string>
+    <key>LSMinimumSystemVersion</key>
+    <string>13.0</string>
+</dict>
+</plist>
+EOF
+( extract_archive "$TMP/archive-v2" ) >/dev/null 2>&1
+[[ "$(cat "$RECORD" 2>/dev/null)" == "45.8.2" ]] \
+    && pass "version read from the framework's Info.plist" \
+    || fail "recorded '$(cat "$RECORD" 2>/dev/null)', want 45.8.2"
+rm -rf "$TMP/archive-v2/Claude.app/Contents/Frameworks"
+rm -rf "$WORK_DIR/extract"   # one WORK_DIR serves this whole harness; a real run gets its own
+( extract_archive "$TMP/archive-v2" ) >/dev/null 2>&1
+[[ ! -e "$RECORD" ]] \
+    && pass "a build without one drops the stale record" \
+    || fail "stale record kept: $(cat "$RECORD")"
+
 section "Failed extraction leaves the live tree untouched"
 ( FAKE_ASAR_FAIL=1 extract_archive "$TMP/archive-v1" ) >/dev/null 2>&1
 rc=$?
