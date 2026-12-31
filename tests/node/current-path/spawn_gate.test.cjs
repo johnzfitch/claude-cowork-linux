@@ -11,7 +11,7 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 
 const COWORK = path.join(__dirname, '../../../stubs/cowork');
-const { createSpawnGate, gateWorkerFork, WORKER_ENTRY_ENV } = require(path.join(COWORK, 'spawn_gate.js'));
+const { createSpawnGate, gatePtySpawn, gateWorkerFork, WORKER_ENTRY_ENV } = require(path.join(COWORK, 'spawn_gate.js'));
 
 const HELPER = '/opt/app/Helpers/disclaimer';
 
@@ -56,6 +56,30 @@ test('a refused command goes to the helper path unchanged', () => {
     { file: HELPER, args: options.args },
     { file: HELPER, args: options.args },
   ]);
+});
+
+test('node-pty: an admitted shell replaces the helper, anything else is left alone', () => {
+  const asked = [];
+  const registry = {
+    resolveDisclaimerCommand(args, { pathEnv } = {}) {
+      asked.push({ args, pathEnv });
+      return args[1] === '/bin/bash' ? { cmd: '/usr/bin/bash', argv0: '/bin/bash', rest: args.slice(2) } : null;
+    },
+  };
+  const calls = [];
+  const spawn = gatePtySpawn((...a) => { calls.push(a); return 'pty'; }, registry);
+  const options = { cwd: '/', env: { PATH: '/usr/bin' } };
+
+  assert.equal(spawn(HELPER, ['--', '/bin/bash', '-l'], options), 'pty');
+  assert.deepEqual(calls.pop(), ['/usr/bin/bash', ['-l'], options]);
+  assert.deepEqual(asked, [{ args: ['--', '/bin/bash', '-l'], pathEnv: '/usr/bin' }]);
+
+  spawn(HELPER, ['--', '/home/u/evil.sh'], options);
+  assert.deepEqual(calls.pop(), [HELPER, ['--', '/home/u/evil.sh'], options], 'refused: the stub runs');
+
+  spawn('/bin/bash', ['-l'], options);
+  assert.deepEqual(calls.pop(), ['/bin/bash', ['-l'], options]);
+  assert.equal(asked.length, 2, 'an unwrapped spawn is not asked about');
 });
 
 test('spawns of anything else never reach the registry', () => {

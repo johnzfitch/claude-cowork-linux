@@ -112,5 +112,35 @@ report="$(doctor 2>&1 | plain)"
 assert_lacks "$report" "never downloaded" "binary present: no report"
 assert_lacks "$report" "does not run" "working asar: no report"
 
+section "5. A Linux node-pty for the built-in terminal"
+PTY="$INSTALL_DIR/linux-app-extracted/node_modules/node-pty"
+mkdir -p "$PTY/build/Release"
+echo '{"version":"1.2.0-beta.18"}' > "$PTY/package.json"
+run_pty() { # FAKE_PACK=ok|noprebuild|fail
+    echo mach-o > "$PTY/build/Release/pty.node"
+    (
+        node() { [[ "$2" == process.arch ]] && echo x64 || echo 1.2.0-beta.18; }
+        npm() {
+            echo "$*" > "$TMP/npm-args"
+            [[ "$FAKE_PACK" != fail ]] || return 1
+            mkdir -p package/prebuilds/linux-x64
+            [[ "$FAKE_PACK" == noprebuild ]] || echo elf > package/prebuilds/linux-x64/pty.node
+            tar czf node-pty-1.2.0-beta.18.tgz package && rm -rf package
+        }
+        install_linux_pty 2>&1
+    ) | plain
+}
+out="$(FAKE_PACK=ok run_pty)"
+assert_eq "$(cat "$PTY/build/Release/pty.node")" "elf" "the Linux build replaces the Mach-O one"
+assert_has "$(cat "$TMP/npm-args")" "node-pty@1.2.0-beta.18" "for the version in the bundle"
+for mode in noprebuild fail; do
+    out="$(FAKE_PACK=$mode run_pty)"
+    assert_has "$out" "terminal will not start" "$mode: says so"
+    assert_eq "$(cat "$PTY/build/Release/pty.node")" "mach-o" "$mode: nothing half-installed"
+done
+rm -rf "$PTY"
+out="$(FAKE_PACK=ok install_linux_pty 2>&1)"; rc=$?
+assert_eq "$rc:$out" "0:" "a bundle without node-pty is skipped"
+
 echo -e "\n${BOLD}Summary:${NC} ${GREEN}${PASS} passed${NC}, ${RED}${FAIL} failed${NC}"
 [[ "$FAIL" -eq 0 ]]
