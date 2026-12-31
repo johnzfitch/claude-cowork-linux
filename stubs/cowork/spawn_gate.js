@@ -106,6 +106,23 @@ function installSpawnGate({ disclaimerBin, registry }) {
   });
 }
 
+// node-pty's spawn(file, args, options), for the pty-host worker behind the
+// built-in terminal. It forks in native code, so the gate above never sees it.
+// The path comes from the main process, whose resourcesPath differs from the
+// worker's, so the helper is recognised by its place in the bundle layout.
+// A refused command still runs the stub, and the terminal reports its exit.
+function gatePtySpawn(spawn, registry) {
+  return function(file, args, options) {
+    if (typeof file === 'string' && file.endsWith('/Helpers/disclaimer') && Array.isArray(args)) {
+      const admitted = registry.resolveDisclaimerCommand(args, {
+        pathEnv: options && options.env && options.env.PATH,
+      });
+      if (admitted) return spawn.call(this, admitted.cmd, admitted.rest, options);
+    }
+    return spawn.apply(this, arguments);
+  };
+}
+
 // utilityProcess.fork() that starts the bundle's own workers through
 // worker_entry.js. Any other script is forked untouched.
 function gateWorkerFork(fork, workerEntry) {
@@ -126,6 +143,7 @@ function gateWorkerFork(fork, workerEntry) {
 module.exports = Object.freeze({
   WORKER_ENTRY_ENV,
   createSpawnGate,
+  gatePtySpawn,
   gateWorkerFork,
   helperPath,
   installSpawnGate,

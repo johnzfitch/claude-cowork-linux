@@ -12,7 +12,18 @@ const { spawnSync } = require('child_process');
 // resolver should skip such entries and fall through to the native Linux
 // binary (CLAUDE_CODE_PATH / ~/.local/bin/claude).
 
-const ELF_MAGIC = Buffer.from([0x7f, 0x45, 0x4c, 0x46, 0x01, 0x01, 0x01]); // ELF
+// The first 20 bytes of a little-endian ELF; e_machine is the last two.
+function elfHeader(machine) {
+  const header = Buffer.alloc(20);
+  header.set([0x7f, 0x45, 0x4c, 0x46, 0x02, 0x01, 0x01]);
+  header.writeUInt16LE(machine, 18);
+  return header;
+}
+const X86_64 = 62;
+const AARCH64 = 183;
+const onArm = os.machine() === 'aarch64';
+const ELF_MAGIC = elfHeader(onArm ? AARCH64 : X86_64);
+const FOREIGN_ELF = elfHeader(onArm ? X86_64 : AARCH64);
 const MACHO_MAGIC = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0x07, 0x00]);      // Mach-O 64-bit
 
 function stageStub(t) {
@@ -121,6 +132,21 @@ test('a valid Linux ELF in claude-code-vm is preferred', (t) => {
 
   const resolved = resolveInChild(ctx);
   assert.equal(resolved, vmBin, 'a runnable Linux binary in claude-code-vm should win');
+});
+
+// The asar is told it runs on arm64 and downloads the CLI for that. Preferring
+// it on x86_64 failed every session with "spawn ENOEXEC". The spoof is applied
+// here too: process.arch must not be what decides.
+test('an ELF for another CPU in claude-code-vm is skipped', (t) => {
+  const ctx = stageStub(t);
+  const vmBin = path.join(ctx.tempHome, '.config', 'Claude', 'claude-code-vm', '2.0.0', 'claude');
+  const nativeBin = path.join(ctx.tempHome, 'native', 'claude');
+  writeBinary(vmBin, FOREIGN_ELF);
+  writeBinary(nativeBin, ELF_MAGIC);
+
+  const spoof = "Object.defineProperty(process, 'arch', { value: 'arm64' });";
+  const resolved = resolveInChild(ctx, { CLAUDE_CODE_PATH: nativeBin }, spoof);
+  assert.equal(resolved, nativeBin);
 });
 
 // Installs that none of the fixed paths cover (nvm, volta, a custom prefix)

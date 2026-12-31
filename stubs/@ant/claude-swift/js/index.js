@@ -175,6 +175,9 @@ function compareSemverDesc(a, b) {
   return 0;
 }
 
+// ELF e_machine by os.machine(), which unlike process.arch is not spoofed.
+const ELF_MACHINE = Object.freeze({ x86_64: 62, aarch64: 183 });
+
 function isRunnableLinuxBinary(p) {
   // Real full paths only -- symlinks are banned. The launch.sh band-aid and
   // stale installs can plant loose symlinks in a claude-code-vm root; following
@@ -188,10 +191,15 @@ function isRunnableLinuxBinary(p) {
     fs.accessSync(p, fs.constants.X_OK);        // must be executable
     const fd = fs.openSync(p, 'r');
     try {
-      const buf = Buffer.alloc(4);
-      if (fs.readSync(fd, buf, 0, 4, 0) < 4) return false;
-      // ELF: 0x7F 'E' 'L' 'F'
-      if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) return true;
+      const buf = Buffer.alloc(20);
+      const read = fs.readSync(fd, buf, 0, 20, 0);
+      if (read < 4) return false;
+      // ELF: 0x7F 'E' 'L' 'F', and built for this CPU. We report arm64 to the
+      // asar, so it can download the aarch64 CLI on an x86_64 host (20.10192.1).
+      if (buf[0] === 0x7f && buf[1] === 0x45 && buf[2] === 0x4c && buf[3] === 0x46) {
+        const machine = ELF_MACHINE[os.machine()];
+        return read === 20 && (machine === undefined || buf.readUInt16LE(18) === machine);
+      }
       // Shebang script (#!) -- a node/sh wrapper is fine
       if (buf[0] === 0x23 && buf[1] === 0x21) return true;
       // Mach-O (0xCF/0xCE/0xFE/0xCA magic) and anything else: reject.
@@ -1201,8 +1209,10 @@ class SwiftAddonStub extends EventEmitter {
         return true;
       },
       // asar 19.x probes VM support once per app version and caches the
-      // string; "supported" matches the patched platform gate.
-      isVirtualizationSupported: async () => {
+      // string; "supported" matches the patched platform gate. It must be a
+      // plain string: startVM compares it without awaiting, and a promise there
+      // marks the VM offline, so every device_bash after the first is refused.
+      isVirtualizationSupported: () => {
         trace('vm.isVirtualizationSupported() called');
         return 'supported';
       },
@@ -1260,6 +1270,12 @@ class SwiftAddonStub extends EventEmitter {
         if (!targetDir.startsWith(claudeConfigRoot + '/')) {
           trace('vm.installSdk() REJECTED: subpath resolves outside Claude config: ' + targetDir);
           return { success: false, error: 'Install path outside allowed directory' };
+        }
+
+        // Not a release: asar 20.x passes this marker before each device_bash to
+        // ask whether the guest can see the shared folder. That is a host path here.
+        if (version === 'share-check-only') {
+          return { success: true };
         }
 
         try {

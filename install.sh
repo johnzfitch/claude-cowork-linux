@@ -897,6 +897,30 @@ install_stubs() {
     log_success "Stubs installed"
 }
 
+# The archive's node-pty is a Mach-O binary, so the built-in terminal cannot
+# start. node-pty publishes Linux builds in its npm package; take the one for
+# exactly the version in the bundle (npm checks the package's integrity hash).
+# Not fatal: everything but the terminal works without it.
+install_linux_pty() {
+    local pty_dir="$INSTALL_DIR/linux-app-extracted/node_modules/node-pty"
+    local version arch tmp
+    [[ -f "$pty_dir/package.json" ]] || return 0
+    version="$(node -p 'require(process.argv[1]).version' "$pty_dir/package.json" 2>/dev/null)" || version=""
+    arch="$(node -p process.arch 2>/dev/null)" || arch=""
+    tmp="$WORK_DIR/node-pty"
+    rm -rf "$tmp"
+    mkdir -p "$tmp"
+    if [[ -n "$version" && -n "$arch" ]] \
+        && (cd "$tmp" && npm pack "node-pty@$version" --silent >/dev/null 2>&1 && tar xzf node-pty-*.tgz) \
+        && [[ -f "$tmp/package/prebuilds/linux-$arch/pty.node" ]]; then
+        mkdir -p "$pty_dir/build/Release"
+        cp -f "$tmp/package/prebuilds/linux-$arch/pty.node" "$pty_dir/build/Release/pty.node"
+        log_success "Built-in terminal: Linux node-pty $version installed"
+    else
+        log_warn "No Linux build of node-pty ${version:-(unknown version)}; the built-in terminal will not start."
+    fi
+}
+
 # ============================================================
 # Version sentinel
 # ============================================================
@@ -1885,6 +1909,7 @@ main() {
         extract_archive "$archive_path"
         echo ""
         install_stubs
+        install_linux_pty
         echo ""
         apply_patches
         echo ""
@@ -1910,6 +1935,7 @@ main() {
 
     # Step 5: Bake stubs into node_modules
     install_stubs
+    install_linux_pty
     echo ""
 
     # Step 6: Apply patches
