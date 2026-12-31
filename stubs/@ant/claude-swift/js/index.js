@@ -1209,8 +1209,10 @@ class SwiftAddonStub extends EventEmitter {
         return true;
       },
       // asar 19.x probes VM support once per app version and caches the
-      // string; "supported" matches the patched platform gate.
-      isVirtualizationSupported: async () => {
+      // string; "supported" matches the patched platform gate. It must be a
+      // plain string: startVM compares it without awaiting, and a promise there
+      // marks the VM offline, so every device_bash after the first is refused.
+      isVirtualizationSupported: () => {
         trace('vm.isVirtualizationSupported() called');
         return 'supported';
       },

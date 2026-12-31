@@ -130,16 +130,16 @@ test('claude-swift stub reports VM support and no native feature groups', (t) =>
 
   const script = `
     const addon = require(${JSON.stringify(path.join(stubDir, 'index.js'))});
-    addon.vm.isVirtualizationSupported().then((support) => {
-      console.log(JSON.stringify({
-        support,
-        pressureSubscribed: addon.memoryPressure.subscribe(() => {}),
-        networkSubscribed: addon.networkPath.subscribe(() => {}),
-        harbor: addon.nativeGroup('harbor') === undefined,
-        sableOtter: addon.nativeGroup('sableOtter') === undefined,
-      }));
-      process.exit(0);
-    });
+    // Not awaited: startVM compares the return value directly.
+    const support = addon.vm.isVirtualizationSupported();
+    console.log(JSON.stringify({
+      support,
+      pressureSubscribed: addon.memoryPressure.subscribe(() => {}),
+      networkSubscribed: addon.networkPath.subscribe(() => {}),
+      harbor: addon.nativeGroup('harbor') === undefined,
+      sableOtter: addon.nativeGroup('sableOtter') === undefined,
+    }));
+    process.exit(0);
   `;
 
   const child = runScript(tempRoot, script);
