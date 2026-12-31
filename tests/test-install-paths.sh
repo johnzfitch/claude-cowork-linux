@@ -71,15 +71,6 @@ assert_file_size_ge() {
     fi
 }
 
-assert_grep() {
-    local pattern="$1" file="$2" label="$3"
-    if grep -q "$pattern" "$file" 2>/dev/null; then
-        pass "$label"
-    else
-        fail "$label (pattern not found: $pattern)"
-    fi
-}
-
 ensure_shared_tmp() {
     if [[ -z "$SHARED_TMP" ]]; then
         SHARED_TMP=$(mktemp -d)
@@ -320,14 +311,24 @@ stage_4() {
         return
     fi
 
-    python3 "$REPO_ROOT/enable-cowork.py" "$index_js" || {
+    # Every main-process file, found the way the installers find them: on
+    # split-entry builds the platform gate is in a chunk, never in index.js.
+    # shellcheck source=../patch-index.sh
+    source "$REPO_ROOT/patch-index.sh"
+    patch_index_collect_targets "$app_dir/.vite/build"
+
+    python3 "$REPO_ROOT/enable-cowork.py" --batch "${INDEX_TARGETS[@]}" || {
         fail "enable-cowork.py first run failed"
         return
     }
-    assert_grep "cowork-patched" "$index_js" "Patch marker present"
+    if grep -q "cowork-patched" "${INDEX_TARGETS[@]}"; then
+        pass "Patch marker present"
+    else
+        fail "Patch marker missing"
+    fi
 
     # Idempotency: run again, should succeed
-    if python3 "$REPO_ROOT/enable-cowork.py" "$index_js" 2>/dev/null; then
+    if python3 "$REPO_ROOT/enable-cowork.py" --batch "${INDEX_TARGETS[@]}" >/dev/null 2>&1; then
         pass "Patch idempotent (second run OK)"
     else
         fail "Patch not idempotent"
@@ -357,23 +358,25 @@ stage_5() {
 
     assert_file_size_ge "$output" 1000000 "Repacked asar >= 1MB"
 
-    # Verify key entries exist in listing
+    # Verify key entries exist in listing. Here-strings, not `echo |`: grep -q
+    # exits at the first match, and on a listing larger than the pipe buffer
+    # echo then dies of SIGPIPE, which pipefail reports as "missing".
     local listing
     listing=$(asar list "$output" 2>/dev/null)
 
-    if echo "$listing" | grep -q "\.vite/build/index.js"; then
+    if grep -q "\.vite/build/index.js" <<< "$listing"; then
         pass "asar contains .vite/build/index.js"
     else
         fail "asar missing .vite/build/index.js"
     fi
 
-    if echo "$listing" | grep -q "node_modules/@ant/claude-swift/js/index.js"; then
+    if grep -q "node_modules/@ant/claude-swift/js/index.js" <<< "$listing"; then
         pass "asar contains swift stub"
     else
         fail "asar missing swift stub"
     fi
 
-    if echo "$listing" | grep -q "node_modules/@ant/claude-native/index.js"; then
+    if grep -q "node_modules/@ant/claude-native/index.js" <<< "$listing"; then
         pass "asar contains native stub"
     else
         fail "asar missing native stub"

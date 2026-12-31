@@ -90,5 +90,17 @@ section "--update regenerates the launcher"
 _upd="$(awk '/--update flow/,/Update complete/' "$REPO_ROOT/install.sh")"
 grep -q 'create_launcher' <<<"$_upd" && pass "--update calls create_launcher" || fail "--update leaves an old launcher in place"
 
+section "install.sh answers its own flags before doing any work"
+for flag in --help -h; do
+    out="$(bash "$REPO_ROOT/install.sh" "$flag" 2>&1)"; rc=$?
+    [[ $rc -eq 0 && "$out" == *"Usage: ./install.sh"* && "$out" != *"Checking dependencies"* ]] \
+        && pass "$flag prints usage and exits 0" \
+        || fail "$flag: rc=$rc, output: $(echo "$out" | tail -2)"
+done
+out="$(bash "$REPO_ROOT/install.sh" --udpate 2>&1)"; rc=$?
+[[ $rc -ne 0 && "$out" == *"Unknown option: --udpate"* && "$out" != *"Checking dependencies"* ]] \
+    && pass "a mistyped flag is refused, not taken for an archive" \
+    || fail "mistyped flag: rc=$rc, output: $(echo "$out" | tail -2)"
+
 echo -e "\n${BOLD}Summary:${NC} ${GREEN}${PASS} passed${NC}, ${RED}${FAIL} failed${NC}"
 [[ "$FAIL" -eq 0 ]]
