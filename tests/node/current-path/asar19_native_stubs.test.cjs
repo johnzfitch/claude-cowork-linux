@@ -268,3 +268,30 @@ test('absent.json lists only real add-on members; audit false positives live in 
     assert.doesNotMatch(reason, /false positive/);
   }
 });
+
+test('claude-swift stub answers the share check without downloading', (t) => {
+  const { tempRoot, stubDir } = createPackedApp(t, ['@ant', 'claude-swift', 'js']);
+
+  // A curl that only leaves a mark, so a regression never touches the network.
+  const binDir = path.join(tempRoot, 'fake-bin');
+  const curlMark = path.join(tempRoot, 'curl-ran');
+  fs.mkdirSync(binDir);
+  fs.writeFileSync(path.join(binDir, 'curl'), `#!/bin/sh\n: > '${curlMark}'\nexit 22\n`, { mode: 0o755 });
+
+  const script = `
+    process.env.PATH = ${JSON.stringify(binDir)} + ':' + process.env.PATH;
+    process.env.XDG_CONFIG_HOME = ${JSON.stringify(path.join(tempRoot, 'config'))};
+    const path = require('path');
+    const addon = require(${JSON.stringify(path.join(stubDir, 'index.js'))});
+    const storage = path.join(process.env.XDG_CONFIG_HOME, 'Claude', 'claude-code-vm');
+    addon.vm.installSdk(storage.slice(1), 'share-check-only').then((result) => {
+      console.log(JSON.stringify(result));
+      process.exit(0);
+    });
+  `;
+
+  const child = runScript(tempRoot, script);
+  assert.equal(child.status, 0, child.stderr);
+  assert.deepEqual(JSON.parse(child.stdout.trim().split('\n').pop()), { success: true });
+  assert.equal(fs.existsSync(curlMark), false, 'the share check must not download');
+});

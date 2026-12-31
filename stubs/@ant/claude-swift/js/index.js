@@ -1272,6 +1272,12 @@ class SwiftAddonStub extends EventEmitter {
           return { success: false, error: 'Install path outside allowed directory' };
         }
 
+        // Not a release: asar 20.x passes this marker before each device_bash to
+        // ask whether the guest can see the shared folder. That is a host path here.
+        if (version === 'share-check-only') {
+          return { success: true };
+        }
+
         try {
           fs.accessSync(targetBin, fs.constants.X_OK);
           fs.accessSync(path.join(targetDir, '.verified'));
